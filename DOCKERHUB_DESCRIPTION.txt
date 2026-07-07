@@ -1,0 +1,1 @@
+Phone-first self-hosted NAS media player for OpenList/AList and WebDAV sources.

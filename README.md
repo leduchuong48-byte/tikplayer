@@ -1,59 +1,47 @@
-# Tikplayer 2.4
+# Tikplayer 2.6
 
-![Tikplayer UI Preview](docs/reviewed-ui/approved-01-review-01-entry-39.png)
+[![Docker Pulls](https://img.shields.io/docker/pulls/leduchuong/tikplayer?style=flat-square)](https://hub.docker.com/r/leduchuong/tikplayer)
+[![Image Version](https://img.shields.io/badge/version-2.6-2b63d9?style=flat-square)](https://hub.docker.com/r/leduchuong/tikplayer)
+[![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](DISCLAIMER.md)
 
-[![Docker Pulls](https://img.shields.io/docker/pulls/leduchuong/tikplayer?logo=docker&label=Docker%20Pulls&style=flat-square)](https://hub.docker.com/r/leduchuong/tikplayer)
-[![GitHub Stars](https://img.shields.io/github/stars/leduchuong48-byte/tikplayer?style=flat-square)](https://github.com/leduchuong48-byte/tikplayer/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/leduchuong48-byte/tikplayer?style=flat-square)](https://github.com/leduchuong48-byte/tikplayer/network/members)
-[![GitHub Issues](https://img.shields.io/github/issues/leduchuong48-byte/tikplayer?style=flat-square)](https://github.com/leduchuong48-byte/tikplayer/issues)
-[![Platform: AMD64](https://img.shields.io/badge/Platform-AMD64-blue.svg)](#)
-[![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](#)
+中文 | [English](README_en.md)
 
-[English](README_en.md)
+Tikplayer is a self-hosted NAS media browser and vertical streaming player for OpenList/AList and WebDAV sources. It focuses on the everyday pain of browsing large personal video libraries on phones: direct playback can stall, folder playback can mix media types, and mobile seek bars can fight system gestures. Tikplayer keeps the first screen as the player, adds direct-stream plus HLS fallback, and keeps source credentials local to your own deployment. Better alternative to juggling raw OpenList tabs for NAS media playback.
 
-> AList 媒体浏览、播放与整理的 Web 界面。
+## Why This Tool?
 
-Tikplayer 2.4 是一个用于 AList 媒体源浏览、播放、下载和整理的 Web 界面，适合部署在 NAS 或其他自托管环境中。
+Many home NAS setups can expose files, but they do not feel like a daily-use mobile player. Large MP4 files may have slow startup, Android gestures can interrupt seeking, and switching between random playback and folder playback is awkward. Tikplayer turns those rough edges into a focused PWA experience: tap, play, seek, collect, delete, and return to random playback without moving files into a heavyweight media server.
 
-## Why this tool?（为什么要做它）
+## Version Highlights
 
-常见文件浏览器更偏向通用文件管理，而不是围绕媒体播放流程组织操作。Tikplayer 把刷新源、随机播放、目录播放、下载、移动、删除和转码回退放到同一套 Web 界面里，减少在多个页面之间切换。
+- Version 2.6 adds a lighter PWA icon set and cache-busted manifest links.
+- Android seeking uses an elevated, inset seek rail to avoid system edge and bottom gestures.
+- File-page playback creates a temporary folder playlist and includes a return-to-random control.
+- Progressive MP4 playback keeps Range/HEAD semantics, with HLS fallback for slow-start files.
+- Folder playback filters image assets out of video queues.
 
-## 当前版本亮点
+## UI Preview
 
-- 面向 AList 源的视频浏览与播放界面
-- 首页直接提供刷新源、全屏、下载、静音、旋转、收纳、删除等高频操作
-- 文件页支持多源切换、目录浏览、搜索、整目录播放、右键/长按操作
-- 设置页支持账号管理、路径选择、快捷收纳目录配置
-- 内置直接播放与转码回退能力，支持 `qsv`、`vaapi`、`cpu` 三种转码后端
-- 当前公开镜像标签提供 `linux/amd64` 构建，硬件加速路径面向 Intel `/dev/dri`，其他架构请自行构建
-
-## UI 界面展示
-
-以下截图为人工审核通过后的主要工作界面，按页面计划顺序展示。
-
-![UI截图 1](docs/reviewed-ui/approved-01-review-01-entry-39.png)
-
-![UI截图 2](docs/reviewed-ui/approved-02-review-02-entry-43.png)
-
-![UI截图 3](docs/reviewed-ui/approved-03-review-03-entry-35.png)
+The app opens directly into a full-screen mobile player with bottom navigation, right-side playback actions, a dedicated seek rail, source management, folder browsing, and collection/deletion workflows. Public screenshots are intentionally omitted from this package so real NAS paths, filenames, and media thumbnails are not published.
 
 ## Quick Start
 
 ```bash
-docker run --rm -p 1015:8000 leduchuong/tikplayer:latest
+docker run -d --name tikplayer -p 8080:8000 -v tikplayer-data:/app/data --restart unless-stopped leduchuong/tikplayer:2.6
 ```
 
-## Docker Compose（Portainer / NAS 可直接粘贴）
+Open `http://localhost:8080`, add an OpenList/AList or WebDAV source, then scan your media root.
+
+## Docker Compose
 
 ```yaml
 services:
   tikplayer:
-    image: leduchuong/tikplayer:latest
+    image: leduchuong/tikplayer:2.6
     container_name: tikplayer
     restart: unless-stopped
     ports:
-      - "1015:8000"
+      - "8080:8000"
     env_file:
       - .env
     devices:
@@ -65,37 +53,35 @@ services:
       - LIBVA_DRIVER_NAME=iHD
       - TRANSCODE_BACKENDS=qsv,vaapi,cpu
     volumes:
-      - ./image:/app/image
-      - ./data:/app/data
-      - ./static:/app/static:ro
+      - tikplayer-data:/app/data
+      - tikplayer-image:/app/image
     shm_size: "2gb"
+
+volumes:
+  tikplayer-data:
+  tikplayer-image:
 ```
 
-## 配置说明
+## Configuration
 
-- 默认服务端口是 `8000`，常见宿主机映射示例是 `1015:8000`
-- 首次进入后在“我的”页面配置 AList 地址、用户名、密码和扫描目录
-- 推荐保留 `/dev/dri` 映射，以启用 `qsv` 或 `vaapi` 硬件转码
-- 若没有可用显卡，应用会回退到 `cpu` 转码
+Copy `.env.example` to `.env`, change the admin password hash, and add your own OpenList/AList or WebDAV source in the UI. Use `ALLOWED_ALIST_HOSTS` in production if you want to restrict which upstream hosts the server can contact.
 
-## 主要能力
+## Upgrade
 
-- AList 账号登录、目录选择、源配置持久化
-- 随机播放、目录播放、媒体下载、全屏和旋转控制
-- 快捷收纳目录、重命名、删除、移动等整理动作
-- 启动时刷新媒体池，并提供手动刷新与状态接口
-- PWA 安装提示、离线页、基础服务工作线程支持
+Pull the new image, recreate the container, and keep the `/app/data` volume mounted. PWA users may need to refresh once so the updated service worker, manifest, and icon cache take effect.
+
+## Project Structure
+
+- `main.py`: FastAPI backend, source management, stream proxy, HLS fallback, token persistence.
+- `index.html`: PWA shell and custom player UI.
+- `sw.js`: service worker cache strategy.
+- `static/playback-policy.js`: playback route policy helpers.
+- `tests/` and `test_*`: frontend and backend contract tests.
 
 ## GitHub Topics
 
-`#nas` `#homelab` `#selfhosted` `#alist` `#media-player` `#pwa` `#docker`
+Suggested topics: `nas`, `homelab`, `selfhosted`, `webdav`, `alist`, `openlist`, `pwa`, `media-server`.
 
-## Support
+## Support And Disclaimer
 
-- Issues: https://github.com/leduchuong48-byte/tikplayer/issues
-- Repository: https://github.com/leduchuong48-byte/tikplayer
-- Docker Hub: https://hub.docker.com/r/leduchuong/tikplayer
-
-## 免责声明
-
-使用本项目即表示你已阅读并同意 [免责声明](DISCLAIMER.md)。请只在你有权访问和处理的媒体源上使用它。
+Tikplayer is intended for personal media you are allowed to access and play. Do not publish private server URLs, tokens, cookies, or real NAS paths. See [DISCLAIMER.md](DISCLAIMER.md) for the full disclaimer.

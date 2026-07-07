@@ -4,7 +4,7 @@ ARG JELLYFIN_FFMPEG_VERSION=7.1.3-6
 ARG JELLYFIN_FFMPEG_URL=https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v7.1.3-6/jellyfin-ffmpeg_7.1.3-6_portable_linux64-gpl.tar.xz
 
 LABEL org.opencontainers.image.title="Tikplayer"
-LABEL org.opencontainers.image.version="2.4"
+LABEL org.opencontainers.image.version="2.6"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \

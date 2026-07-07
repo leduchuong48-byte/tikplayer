@@ -31,9 +31,9 @@ class TokenRefreshPersistenceTests(unittest.IsolatedAsyncioTestCase):
         main.token_cipher = None
         main._load_or_create_token_cipher()
 
-        self.base_url = "https://api.openai.com/v1"
-        self.username = "demo"
-        self.password = "secret"
+        self.base_url = "https://alist.example.com"
+        self.username = "example-user"
+        self.password = "example-password"
         self.cache_key = main._token_cache_key(self.base_url, self.username, self.password)
 
     def _restore_globals(self):

@@ -5,17 +5,20 @@ import re
 import time
 import base64
 import hashlib
+import shutil
 import httpx
 import asyncio
 import urllib.parse
 import subprocess
 import uuid
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from collections import deque
 from typing import List, Dict, Optional, Any
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import RedirectResponse, HTMLResponse, StreamingResponse, FileResponse
+from fastapi.responses import RedirectResponse, HTMLResponse, StreamingResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -26,6 +29,7 @@ from cryptography.fernet import Fernet, InvalidToken
 class SourceModel(BaseModel):
     name: str
     url: str
+    driver: str = "openlist"
     username: str = ""
     password: str = ""
     root_path: str = "/"
@@ -35,12 +39,14 @@ class SourceModel(BaseModel):
 
 class SourceAuthModel(BaseModel):
     url: str
+    driver: str = "openlist"
     username: str = ""
     password: str = ""
 
 
 class SourceDirsModel(SourceAuthModel):
     path: str = "/"
+    refresh: bool = False
 
 class RenameModel(BaseModel):
     source: str
@@ -77,6 +83,19 @@ class PlaybackDebugEventModel(BaseModel):
     detail: str = ""
 
 
+@dataclass
+class PlaybackResolveResult:
+    status: str
+    url: str = ""
+    mode: str = ""
+    source: str = ""
+    path: str = ""
+    error_type: str = ""
+    message: str = ""
+    headers: Optional[Dict[str, str]] = None
+    auth: Optional[Any] = None
+
+
 # --- 全局变量 ---
 DATA_DIR = "data"
 CONFIG_FILE = os.path.join(DATA_DIR, "sources.json")
@@ -94,6 +113,8 @@ shared_http_client: Optional[httpx.AsyncClient] = None
 stale_prune_task: Optional[asyncio.Task] = None
 reload_state_lock = asyncio.Lock()
 reload_worker_task: Optional[asyncio.Task] = None
+hls_session_lock = asyncio.Lock()
+hls_sessions: Dict[str, Dict[str, Any]] = {}
 reload_state: Dict[str, object] = {
     "is_refreshing": False,
     "queue_size": 0,
@@ -144,10 +165,13 @@ MEDIA_EXTENSIONS = {
 }
 NATIVE_FORMATS = ('.mp4', '.webm', '.mov')
 APP_NAME = "Tikplayer"
-APP_VERSION = "2.4"
+APP_VERSION = "2.6"
 
 load_dotenv()
 
+HLS_ROOT_DIR = os.getenv("TIKPLAYER_HLS_DIR", "/tmp/tikplayer-hls")
+HLS_SESSION_TTL_SECONDS = max(300, int(os.getenv("TIKPLAYER_HLS_TTL_SECONDS", "21600")))
+HLS_READY_TIMEOUT_SECONDS = max(5, int(os.getenv("TIKPLAYER_HLS_READY_TIMEOUT_SECONDS", "20")))
 TOKEN_TTL_FALLBACK_SECONDS = max(300, int(os.getenv("ALIST_TOKEN_TTL_SECONDS", "21600")))
 TOKEN_REFRESH_BUFFER_SECONDS = max(60, int(os.getenv("ALIST_TOKEN_REFRESH_BUFFER_SECONDS", "600")))
 TOKEN_REFRESH_RETRY_SECONDS = max(30, int(os.getenv("ALIST_TOKEN_REFRESH_RETRY_SECONDS", "120")))
@@ -698,10 +722,10 @@ class AlistHelper:
             print(f"Error: {e}")
             return False
     @staticmethod
-    async def list_files_with_error(client: httpx.AsyncClient, base_url: str, token: str, path: str) -> tuple[List[dict], Optional[str]]:
+    async def list_files_with_error(client: httpx.AsyncClient, base_url: str, token: str, path: str, refresh: bool = False) -> tuple[List[dict], Optional[str]]:
         base_url = base_url.rstrip('/').replace('/dav', '')
         url = f"{base_url}/api/fs/list"
-        payload = {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": False}
+        payload = {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": bool(refresh)}
         try:
             resp = await client.post(url, headers=AlistHelper.get_headers(token), json=payload, timeout=30.0)
             if resp.status_code == 200:
@@ -758,6 +782,192 @@ class AlistHelper:
             if data.get('code') == 200: return True, "Success"
             else: return False, data.get('message', 'Unknown Error')
         except Exception as e: return False, str(e)
+
+
+def _normalize_source_driver_value(driver: object) -> str:
+    raw = str(driver or "openlist").strip().lower()
+    if raw in {"webdav", "dav"}:
+        return "webdav"
+    return "openlist"
+
+
+class WebDavHelper:
+    USER_AGENT = f"{APP_NAME}/{APP_VERSION}"
+    DAV_NS = "{DAV:}"
+
+    @staticmethod
+    def build_url(base_url: str, path: str) -> str:
+        base = str(base_url or "").rstrip("/")
+        clean_path = _normalize_media_path(path)
+        encoded_path = "/".join(
+            urllib.parse.quote(part, safe="")
+            for part in clean_path.split("/")
+            if part
+        )
+        return f"{base}/{encoded_path}" if encoded_path else f"{base}/"
+
+    @staticmethod
+    def get_auth(username: str = "", password: str = "", mode: str = "basic") -> Optional[Any]:
+        if not username and not password:
+            return None
+        if str(mode or "").lower() == "digest":
+            return httpx.DigestAuth(username, password)
+        return httpx.BasicAuth(username, password)
+
+    @staticmethod
+    def get_headers(username: str = "", password: str = "", mode: str = "basic") -> Dict[str, str]:
+        headers = {"User-Agent": WebDavHelper.USER_AGENT}
+        if (username or password) and str(mode or "").lower() != "digest":
+            raw = f"{username}:{password}".encode("utf-8")
+            headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+        return headers
+
+    @staticmethod
+    async def request(
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        username: str = "",
+        password: str = "",
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 30.0,
+        follow_redirects: bool = True,
+        content: Optional[str] = None,
+    ) -> tuple[httpx.Response, str]:
+        base_headers = {"User-Agent": WebDavHelper.USER_AGENT}
+        if headers:
+            base_headers.update(headers)
+        auth = WebDavHelper.get_auth(username, password, "basic")
+        resp = await client.request(
+            method,
+            url,
+            headers=base_headers,
+            auth=auth,
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            content=content,
+        )
+        www_auth = str(resp.headers.get("www-authenticate") or "").lower()
+        if resp.status_code == 401 and "digest" in www_auth and (username or password):
+            await resp.aclose()
+            resp = await client.request(
+                method,
+                url,
+                headers=base_headers,
+                auth=WebDavHelper.get_auth(username, password, "digest"),
+                timeout=timeout,
+                follow_redirects=follow_redirects,
+                content=content,
+            )
+            return resp, "digest"
+        return resp, "basic" if (username or password) else ""
+
+    @staticmethod
+    def parse_multistatus(xml_text: str, request_url: str) -> List[dict]:
+        root = ET.fromstring(xml_text)
+        request_path = urllib.parse.unquote(urllib.parse.urlparse(request_url).path).rstrip("/") or "/"
+        items: List[dict] = []
+        for response in root.findall(f".//{WebDavHelper.DAV_NS}response"):
+            href_el = response.find(f"{WebDavHelper.DAV_NS}href")
+            href_text = href_el.text if href_el is not None else ""
+            href_path = urllib.parse.unquote(urllib.parse.urlparse(href_text or "").path).rstrip("/") or "/"
+            if href_path == request_path:
+                continue
+
+            prop = None
+            for propstat in response.findall(f"{WebDavHelper.DAV_NS}propstat"):
+                status_text = propstat.findtext(f"{WebDavHelper.DAV_NS}status") or ""
+                if " 200 " in status_text or status_text.startswith("HTTP/1.1 200"):
+                    prop = propstat.find(f"{WebDavHelper.DAV_NS}prop")
+                    break
+            if prop is None:
+                prop = response.find(f".//{WebDavHelper.DAV_NS}prop")
+            if prop is None:
+                continue
+
+            display_name = prop.findtext(f"{WebDavHelper.DAV_NS}displayname") or ""
+            name = urllib.parse.unquote(display_name).strip()
+            if not name:
+                name = os.path.basename(href_path.rstrip("/"))
+            if not name:
+                continue
+
+            resourcetype = prop.find(f"{WebDavHelper.DAV_NS}resourcetype")
+            is_dir = bool(
+                (resourcetype is not None and resourcetype.find(f"{WebDavHelper.DAV_NS}collection") is not None)
+                or str(href_text or "").endswith("/")
+            )
+            size_text = prop.findtext(f"{WebDavHelper.DAV_NS}getcontentlength") or "0"
+            try:
+                size = int(size_text)
+            except Exception:
+                size = 0
+            items.append({
+                "name": name,
+                "is_dir": is_dir,
+                "size": size,
+                "modified": prop.findtext(f"{WebDavHelper.DAV_NS}getlastmodified") or "",
+            })
+        return items
+
+    @staticmethod
+    async def list_files_with_error(
+        client: httpx.AsyncClient,
+        base_url: str,
+        username: str,
+        password: str,
+        path: str,
+    ) -> tuple[List[dict], Optional[str], str]:
+        url = WebDavHelper.build_url(base_url, path)
+        body = """<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"""
+        try:
+            resp, auth_mode = await WebDavHelper.request(
+                client,
+                "PROPFIND",
+                url,
+                username,
+                password,
+                headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+                content=body,
+            )
+            if resp.status_code in {207, 200}:
+                return WebDavHelper.parse_multistatus(resp.text, url), None, auth_mode
+            if resp.status_code in {401, 403}:
+                return [], "WebDAV auth failed", auth_mode
+            if resp.status_code == 404:
+                return [], "object not found", auth_mode
+            return [], f"HTTP {resp.status_code}", auth_mode
+        except Exception as e:
+            return [], str(e), ""
+
+    @staticmethod
+    async def test_auth(client: httpx.AsyncClient, base_url: str, username: str, password: str, path: str = "/") -> tuple[bool, Optional[str], str]:
+        files, err, auth_mode = await WebDavHelper.list_files_with_error(client, base_url, username, password, path or "/")
+        if err:
+            return False, err, auth_mode
+        return True, None, auth_mode
+
+    @staticmethod
+    async def resolve_media(
+        client: httpx.AsyncClient,
+        base_url: str,
+        username: str,
+        password: str,
+        path: str,
+    ) -> tuple[Optional[str], Optional[str], str]:
+        url = WebDavHelper.build_url(base_url, path)
+        try:
+            resp, auth_mode = await WebDavHelper.request(client, "HEAD", url, username, password, timeout=15.0)
+            if resp.status_code in {200, 204, 206}:
+                return url, None, auth_mode
+            if resp.status_code == 404:
+                return None, "object not found", auth_mode
+            if resp.status_code in {401, 403}:
+                return None, "WebDAV auth failed", auth_mode
+            return None, f"HTTP {resp.status_code}", auth_mode
+        except Exception as e:
+            return None, str(e), ""
 
 
 async def get_source_token(
@@ -851,7 +1061,23 @@ def _parse_transcode_backends() -> List[str]:
     return result or ["qsv", "vaapi", "cpu"]
 
 
-def _build_ffmpeg_cmd(input_url: str, backend: str) -> List[str]:
+def _ffmpeg_header_args(headers: Optional[Dict[str, str]]) -> List[str]:
+    if not headers:
+        return []
+    lines = []
+    for key, value in headers.items():
+        if not key or value is None:
+            continue
+        if str(key).lower() == "content-type":
+            continue
+        lines.append(f"{key}: {value}")
+    if not lines:
+        return []
+    return ["-headers", "\r\n".join(lines) + "\r\n"]
+
+
+def _build_ffmpeg_cmd(input_url: str, backend: str, headers: Optional[Dict[str, str]] = None) -> List[str]:
+    header_args = _ffmpeg_header_args(headers)
     common_input = [
         "ffmpeg",
         "-reconnect", "1",
@@ -860,8 +1086,7 @@ def _build_ffmpeg_cmd(input_url: str, backend: str) -> List[str]:
         "-reconnect_on_http_error", "4xx,5xx",
         "-reconnect_delay_max", "5",
         "-rw_timeout", "15000000",
-        "-i", input_url,
-    ]
+    ] + header_args + ["-i", input_url]
     common_audio = ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
     common_output = ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1"]
 
@@ -877,6 +1102,7 @@ def _build_ffmpeg_cmd(input_url: str, backend: str) -> List[str]:
             "-reconnect_on_http_error", "4xx,5xx",
             "-reconnect_delay_max", "5",
             "-rw_timeout", "15000000",
+        ] + header_args + [
             "-i", input_url,
             "-vf", "format=nv12,hwupload=extra_hw_frames=64",
             "-c:v", "h264_qsv",
@@ -890,7 +1116,7 @@ def _build_ffmpeg_cmd(input_url: str, backend: str) -> List[str]:
         ] + common_audio + common_output
 
     if backend == "vaapi":
-        return ["ffmpeg", "-vaapi_device", "/dev/dri/renderD128", "-i", input_url] + [
+        return ["ffmpeg", "-vaapi_device", "/dev/dri/renderD128"] + header_args + ["-i", input_url] + [
             "-vf", "format=nv12,hwupload",
             "-c:v", "h264_vaapi",
             "-b:v", "2500k",
@@ -917,6 +1143,10 @@ def _cleanup_process(process):
         process.wait(timeout=5)
     except Exception:
         pass
+    log_file = getattr(process, "_tikplayer_log_file", None)
+    if log_file:
+        try: log_file.close()
+        except Exception: pass
     for pipe in (process.stdout, process.stderr, process.stdin):
         if pipe:
             try: pipe.close()
@@ -977,12 +1207,12 @@ def get_effective_transcode_backends() -> List[str]:
     backends = [b for b in requested if b == "cpu" or _capability_ok(b)]
     return backends or ["cpu"]
 
-def ffmpeg_transcode_generator(input_url: str):
+def ffmpeg_transcode_generator(input_url: str, headers: Optional[Dict[str, str]] = None):
     backends = get_effective_transcode_backends()
     last_error = ""
 
     for backend in backends:
-        cmd = _build_ffmpeg_cmd(input_url, backend)
+        cmd = _build_ffmpeg_cmd(input_url, backend, headers=headers)
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
         try:
             first_chunk = process.stdout.read(32768) if process.stdout else b""
@@ -1027,6 +1257,283 @@ def ffmpeg_transcode_generator(input_url: str):
             _cleanup_process(process)
 
     raise RuntimeError(f"All transcode backends failed. Last error: {last_error or 'unknown error'}")
+
+
+def _is_safe_hls_session_id(session_id: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{8,80}", str(session_id or "")))
+
+
+def _is_safe_hls_segment_name(name: str) -> bool:
+    return bool(re.fullmatch(r"seg_\d{5}\.ts", str(name or "")))
+
+
+def _hls_session_id(source: str, path: str, meta: Optional[Dict[str, str]] = None) -> str:
+    payload = {
+        "source": source,
+        "path": _normalize_media_path(path),
+        "etag": str((meta or {}).get("etag") or ""),
+        "last_modified": str((meta or {}).get("last-modified") or ""),
+        "size": str((meta or {}).get("content-length") or ""),
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")[:32]
+
+
+def _hls_session_dir(session_id: str) -> str:
+    if not _is_safe_hls_session_id(session_id):
+        raise HTTPException(status_code=400, detail="invalid hls session")
+    return os.path.join(HLS_ROOT_DIR, session_id)
+
+
+def _hls_playlist_path(session_id: str) -> str:
+    return os.path.join(_hls_session_dir(session_id), "index.m3u8")
+
+
+def _hls_segment_path(session_id: str, name: str) -> str:
+    if not _is_safe_hls_segment_name(name):
+        raise HTTPException(status_code=400, detail="invalid hls segment")
+    return os.path.join(_hls_session_dir(session_id), name)
+
+
+def _playlist_ready(path: str) -> bool:
+    if not os.path.exists(path) or os.path.getsize(path) <= 0:
+        return False
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read(4096)
+        return "#EXTM3U" in text and ("#EXTINF" in text or "#EXT-X-ENDLIST" in text)
+    except Exception:
+        return False
+
+
+def _hls_input_for_source(source: str, path: str, resolved: PlaybackResolveResult) -> tuple[str, Optional[Dict[str, str]]]:
+    if _source_driver(source) == "webdav":
+        encoded_source = urllib.parse.quote(source, safe="")
+        encoded_path = urllib.parse.quote(path)
+        return f"http://127.0.0.1:8000/v1/stream?source={encoded_source}&path={encoded_path}", None
+    return resolved.url, resolved.headers
+
+
+def _probe_hls_copy_compatible(input_url: str, headers: Optional[Dict[str, str]] = None) -> bool:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-rw_timeout", "15000000",
+    ] + _ffmpeg_header_args(headers) + [
+        "-show_entries", "stream=codec_type,codec_name",
+        "-of", "json",
+        input_url,
+    ]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+        if p.returncode != 0:
+            return False
+        data = json.loads((p.stdout or b"{}").decode("utf-8", errors="ignore") or "{}")
+        streams = data.get("streams") or []
+        video = next((s for s in streams if s.get("codec_type") == "video"), None)
+        audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        if not video or str(video.get("codec_name") or "").lower() != "h264":
+            return False
+        return not audio_streams or str(audio_streams[0].get("codec_name") or "").lower() == "aac"
+    except Exception:
+        return False
+
+
+def _common_hls_output_args(session_id: str) -> List[str]:
+    session_dir = _hls_session_dir(session_id)
+    return [
+        "-f", "hls",
+        "-hls_time", "6",
+        "-hls_list_size", "0",
+        "-hls_flags", "independent_segments",
+        "-hls_base_url", f"/v1/hls/segment/{session_id}/",
+        "-hls_segment_filename", os.path.join(session_dir, "seg_%05d.ts"),
+        os.path.join(session_dir, "index.m3u8"),
+    ]
+
+
+def _build_hls_ffmpeg_cmd(
+    input_url: str,
+    session_id: str,
+    backend: str,
+    headers: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    header_args = _ffmpeg_header_args(headers)
+    reconnect = [
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_on_network_error", "1",
+        "-reconnect_on_http_error", "4xx,5xx",
+        "-reconnect_delay_max", "5",
+        "-rw_timeout", "15000000",
+    ]
+    hls_output = _common_hls_output_args(session_id)
+
+    if backend == "copy":
+        return ["ffmpeg"] + reconnect + header_args + ["-i", input_url, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-bsf:v", "h264_mp4toannexb"] + hls_output
+
+    common_audio = ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
+    if backend == "qsv":
+        return [
+            "ffmpeg",
+            "-init_hw_device", "vaapi=va:/dev/dri/renderD128",
+            "-init_hw_device", "qsv=qs@va",
+            "-filter_hw_device", "qs",
+        ] + reconnect + header_args + [
+            "-i", input_url,
+            "-vf", "format=nv12,hwupload=extra_hw_frames=64",
+            "-c:v", "h264_qsv",
+            "-low_power", "1",
+            "-bf", "0",
+            "-b:v", "2500k",
+            "-maxrate", "3000k",
+            "-bufsize", "6000k",
+            "-look_ahead", "0",
+            "-g", "60",
+        ] + common_audio + hls_output
+
+    if backend == "vaapi":
+        return ["ffmpeg", "-vaapi_device", "/dev/dri/renderD128"] + reconnect + header_args + [
+            "-i", input_url,
+            "-vf", "format=nv12,hwupload",
+            "-c:v", "h264_vaapi",
+            "-b:v", "2500k",
+            "-maxrate", "3000k",
+            "-bufsize", "6000k",
+        ] + common_audio + hls_output
+
+    return ["ffmpeg"] + reconnect + header_args + [
+        "-i", input_url,
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
+        "-b:v", "2500k",
+        "-maxrate", "3000k",
+        "-bufsize", "6000k",
+        "-g", "60",
+    ] + common_audio + hls_output
+
+
+def _process_alive(process: Optional[subprocess.Popen]) -> bool:
+    return bool(process and process.poll() is None)
+
+
+def _prune_hls_sessions(now: Optional[float] = None) -> None:
+    now = now or time.time()
+    for session_id, info in list(hls_sessions.items()):
+        last_access = float(info.get("last_access") or 0)
+        if now - last_access < HLS_SESSION_TTL_SECONDS:
+            continue
+        process = info.get("process")
+        if _process_alive(process):
+            _cleanup_process(process)
+        hls_sessions.pop(session_id, None)
+        shutil.rmtree(_hls_session_dir(session_id), ignore_errors=True)
+
+
+def _start_hls_process(
+    session_id: str,
+    input_url: str,
+    headers: Optional[Dict[str, str]],
+    prefer_copy: bool,
+) -> tuple[subprocess.Popen, str]:
+    session_dir = _hls_session_dir(session_id)
+    os.makedirs(session_dir, exist_ok=True)
+    playlist_path = _hls_playlist_path(session_id)
+    backends = (["copy"] if prefer_copy else []) + get_effective_transcode_backends()
+    last_error = ""
+
+    for backend in backends:
+        for filename in os.listdir(session_dir):
+            if filename == "hls.log" or filename.endswith(".tmp"):
+                continue
+            target = os.path.join(session_dir, filename)
+            if os.path.isfile(target):
+                os.unlink(target)
+        cmd = _build_hls_ffmpeg_cmd(input_url, session_id, backend, headers=headers)
+        log_path = os.path.join(session_dir, "hls.log")
+        log_file = open(log_path, "ab", buffering=0)
+        process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log_file)
+        setattr(process, "_tikplayer_log_file", log_file)
+        deadline = time.time() + HLS_READY_TIMEOUT_SECONDS
+        while time.time() < deadline:
+            if _playlist_ready(playlist_path):
+                print(f"✅ HLS backend in use: {backend} session={session_id}")
+                return process, backend
+            if process.poll() is not None:
+                break
+            time.sleep(0.25)
+        last_error = f"{backend} failed to produce playlist"
+        _cleanup_process(process)
+        try:
+            log_file.close()
+        except Exception:
+            pass
+
+    raise RuntimeError(last_error or "HLS playlist generation failed")
+
+
+async def _head_resolved_media(resolved: PlaybackResolveResult) -> Dict[str, str]:
+    if shared_http_client is None:
+        return {}
+    try:
+        resp = await shared_http_client.request(
+            "HEAD",
+            resolved.url,
+            headers=resolved.headers or {},
+            auth=resolved.auth,
+            follow_redirects=True,
+            timeout=20.0,
+        )
+        return {
+            key.lower(): value
+            for key, value in resp.headers.items()
+            if key.lower() in {"content-length", "etag", "last-modified"}
+        }
+    except Exception:
+        return {}
+
+
+async def _ensure_hls_session(source: str, path: str) -> str:
+    resolved = await resolve_media_playback(source, path, evict_on_not_found=False)
+    _raise_for_resolve_result(resolved)
+    meta = await _head_resolved_media(resolved)
+    session_id = _hls_session_id(source, path, meta)
+    input_url, input_headers = _hls_input_for_source(source, path, resolved)
+
+    async with hls_session_lock:
+        _prune_hls_sessions()
+        current = hls_sessions.get(session_id)
+        if current:
+            current["last_access"] = time.time()
+            if _playlist_ready(_hls_playlist_path(session_id)) and (
+                _process_alive(current.get("process")) or os.path.exists(_hls_playlist_path(session_id))
+            ):
+                return session_id
+            process = current.get("process")
+            if _process_alive(process):
+                _cleanup_process(process)
+
+        prefer_copy = await asyncio.to_thread(_probe_hls_copy_compatible, input_url, input_headers)
+        process, backend = await asyncio.to_thread(
+            _start_hls_process,
+            session_id,
+            input_url,
+            input_headers,
+            prefer_copy,
+        )
+        hls_sessions[session_id] = {
+            "source": source,
+            "path": _normalize_media_path(path),
+            "process": process,
+            "backend": backend,
+            "created_at": time.time(),
+            "last_access": time.time(),
+        }
+        return session_id
 
 # --- Logic ---
 def _migrate_legacy_configs() -> None:
@@ -1147,6 +1654,37 @@ async def deep_scan_alist(client: httpx.AsyncClient, base_url: str, token: str, 
                     })
     return results
 
+
+async def deep_scan_webdav(client: httpx.AsyncClient, base_url: str, username: str, password: str, root_path: str, source_name: str) -> List[dict]:
+    results = []
+    queue = [root_path or "/"]
+    seen_dirs = set()
+
+    while queue:
+        current_path = _normalize_media_path(queue.pop(0))
+        if current_path in seen_dirs:
+            continue
+        seen_dirs.add(current_path)
+        files, err, _ = await WebDavHelper.list_files_with_error(client, base_url, username, password, current_path)
+        if err:
+            print(f"WebDAV scan failed for source '{source_name}' path '{current_path}': {err}")
+            continue
+        for item in files:
+            full_path = os.path.join(current_path, item.get('name', '')).replace('\\', '/')
+            if item.get('is_dir'):
+                queue.append(full_path)
+            else:
+                ext = os.path.splitext(item.get('name', ''))[1].lower()
+                if ext in MEDIA_EXTENSIONS:
+                    is_img = ext in {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'}
+                    results.append({
+                        "source": source_name,
+                        "path": full_path,
+                        "thumb": "",
+                        "type": "image" if is_img else "video"
+                    })
+    return results
+
 def _reload_snapshot_unlocked() -> dict:
     return {
         "is_refreshing": bool(reload_state.get("is_refreshing", False)),
@@ -1243,12 +1781,23 @@ async def _run_reload_once() -> None:
             for src in sources:
                 name = src['name']
                 url = src['url']
+                driver = _normalize_source_driver_value(src.get('driver') or src.get('type') or src.get('driver_name'))
                 username = src.get('username') or ""
                 password = src.get('password') or ""
                 selected_paths = _selected_paths_from_conf(src)
                 random_enabled = _source_random_enabled(src)
 
-                token, login_err = await get_source_token(client, url, username, password, verify_cached=True)
+                token = ""
+                login_err = None
+                auth_mode = ""
+                if driver == "webdav":
+                    ok, login_err, auth_mode = await WebDavHelper.test_auth(
+                        client, url, username, password, selected_paths[0] if selected_paths else "/"
+                    )
+                    if ok:
+                        token = "webdav"
+                else:
+                    token, login_err = await get_source_token(client, url, username, password, verify_cached=True)
                 sources_done += 1
                 completed_units += 1
                 await _reload_set_progress(
@@ -1263,8 +1812,11 @@ async def _run_reload_once() -> None:
 
                 if token:
                     normalized_conf = dict(src)
+                    normalized_conf["driver"] = driver
                     normalized_conf["selected_paths"] = selected_paths
                     normalized_conf["random_enabled"] = random_enabled
+                    if auth_mode:
+                        normalized_conf["webdav_auth_mode"] = auth_mode
                     new_instances[name] = {"token": token, "url": url, "conf": normalized_conf}
                     if not random_enabled:
                         await _reload_set_progress(
@@ -1290,7 +1842,10 @@ async def _run_reload_once() -> None:
                             current_path=root,
                         )
                         try:
-                            videos = await deep_scan_alist(client, url, token, root, name)
+                            if driver == "webdav":
+                                videos = await deep_scan_webdav(client, url, username, password, root, name)
+                            else:
+                                videos = await deep_scan_alist(client, url, token, root, name)
                         except Exception as e:
                             print(f"Reload scan failed for source '{name}' path '{root}': {e}")
                             videos = []
@@ -1330,7 +1885,11 @@ async def _run_reload_once() -> None:
         for media in new_video_pool:
             src_name = str(media.get("source") or "")
             media_path = _normalize_media_path(str(media.get("path") or "/"))
-            clean_base = str(new_instances.get(src_name, {}).get("url", "")).rstrip('/').replace('/dav', '')
+            src_instance = new_instances.get(src_name, {})
+            src_conf = src_instance.get("conf", {})
+            clean_base = str(src_instance.get("url", "")).rstrip('/')
+            if _normalize_source_driver_value(src_conf.get("driver")) != "webdav":
+                clean_base = clean_base.replace('/dav', '')
             key = f"{clean_base}|{media_path}"
             if key in seen_keys:
                 continue
@@ -1451,13 +2010,27 @@ async def reload_system_async():
     await request_reload(reason="legacy", dedupe=True)
 
 
-def _record_stream_result(ok: bool, source: str, reason: str = "") -> None:
+def _record_stream_result(
+    ok: bool,
+    source: str,
+    reason: str = "",
+    *,
+    driver: str = "",
+    message: str = "",
+    path: str = "",
+) -> None:
     now = time.time()
+    path_hash = ""
+    if path:
+        path_hash = hashlib.sha256(_normalize_media_path(path).encode("utf-8")).hexdigest()[:12]
     stream_events.append({
         "ts": now,
         "ok": bool(ok),
         "source": str(source or ""),
         "reason": str(reason or ""),
+        "driver": str(driver or ""),
+        "message": str(message or "")[:240],
+        "path_hash": path_hash,
     })
     stream_counters["resolve_attempts"] = int(stream_counters.get("resolve_attempts", 0)) + 1
     if ok:
@@ -1479,9 +2052,18 @@ def _stream_health_snapshot(window_sec: int) -> dict:
     recent_total = len(recent)
     recent_fail = [evt for evt in recent if not evt.get("ok")]
     reason_counter: Dict[str, int] = {}
+    source_counter: Dict[str, int] = {}
+    driver_counter: Dict[str, int] = {}
+    source_reason_counter: Dict[str, Dict[str, int]] = {}
     for evt in recent_fail:
         reason = str(evt.get("reason") or "unknown")
+        source = str(evt.get("source") or "unknown")
+        driver = str(evt.get("driver") or "unknown")
         reason_counter[reason] = int(reason_counter.get(reason, 0)) + 1
+        source_counter[source] = int(source_counter.get(source, 0)) + 1
+        driver_counter[driver] = int(driver_counter.get(driver, 0)) + 1
+        per_source = source_reason_counter.setdefault(source, {})
+        per_source[reason] = int(per_source.get(reason, 0)) + 1
 
     fail_rate = 0.0
     if recent_total > 0:
@@ -1493,6 +2075,9 @@ def _stream_health_snapshot(window_sec: int) -> dict:
             "ts": int(float(evt.get("ts", 0.0))),
             "source": str(evt.get("source") or ""),
             "reason": str(evt.get("reason") or ""),
+            "driver": str(evt.get("driver") or ""),
+            "message": str(evt.get("message") or ""),
+            "path_hash": str(evt.get("path_hash") or ""),
         })
 
     return {
@@ -1501,6 +2086,9 @@ def _stream_health_snapshot(window_sec: int) -> dict:
         "window_fail": len(recent_fail),
         "window_fail_rate_pct": fail_rate,
         "window_fail_reasons": reason_counter,
+        "window_fail_sources": source_counter,
+        "window_fail_drivers": driver_counter,
+        "window_fail_by_source_reason": source_reason_counter,
         "window_fail_tail": tail,
         "resolve_attempts": int(stream_counters.get("resolve_attempts", 0)),
         "resolve_success": int(stream_counters.get("resolve_success", 0)),
@@ -1574,6 +2162,7 @@ async def lifespan(app: FastAPI):
     global shared_http_client, stale_prune_task, reload_worker_task
     os.makedirs("image", exist_ok=True)
     os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(HLS_ROOT_DIR, exist_ok=True)
     _load_or_create_token_cipher()
     _load_persisted_tokens()
     try:
@@ -1602,6 +2191,12 @@ async def lifespan(app: FastAPI):
         with suppress(asyncio.CancelledError):
             await reload_worker_task
         reload_worker_task = None
+    for session_id, info in list(hls_sessions.items()):
+        process = info.get("process")
+        if _process_alive(process):
+            _cleanup_process(process)
+        hls_sessions.pop(session_id, None)
+        shutil.rmtree(_hls_session_dir(session_id), ignore_errors=True)
     if shared_http_client is not None:
         await shared_http_client.aclose()
         shared_http_client = None
@@ -1674,9 +2269,14 @@ async def add_source(source: SourceModel):
 @app.post("/v1/source/test-login")
 async def test_source_login(payload: SourceAuthModel):
     async with httpx.AsyncClient() as client:
-        token, login_err = await get_source_token(client, payload.url, payload.username, payload.password, force_refresh=True)
-    if not token:
-        raise HTTPException(status_code=400, detail=login_err or "Login failed")
+        if _normalize_source_driver_value(payload.driver) == "webdav":
+            ok, login_err, _ = await WebDavHelper.test_auth(client, payload.url, payload.username, payload.password)
+            if not ok:
+                raise HTTPException(status_code=400, detail=login_err or "WebDAV login failed")
+        else:
+            token, login_err = await get_source_token(client, payload.url, payload.username, payload.password, force_refresh=True)
+            if not token:
+                raise HTTPException(status_code=400, detail=login_err or "Login failed")
     return {"status": "success"}
 
 
@@ -1685,16 +2285,18 @@ async def browse_source_dirs(payload: SourceDirsModel):
     username = payload.username or ""
     password = payload.password or ""
     async with httpx.AsyncClient() as client:
-        token, login_err = await get_source_token(client, payload.url, username, password)
-        if not token:
-            raise HTTPException(status_code=400, detail=login_err or "Login failed")
-
-        files, err = await AlistHelper.list_files_with_error(client, payload.url, token, payload.path or "/")
-        if err and _is_refreshable_token_error(err):
-            token, login_err = await get_source_token(client, payload.url, username, password, force_refresh=True)
+        if _normalize_source_driver_value(payload.driver) == "webdav":
+            files, err, _ = await WebDavHelper.list_files_with_error(client, payload.url, username, password, payload.path or "/")
+        else:
+            token, login_err = await get_source_token(client, payload.url, username, password)
             if not token:
                 raise HTTPException(status_code=400, detail=login_err or "Login failed")
-            files, err = await AlistHelper.list_files_with_error(client, payload.url, token, payload.path or "/")
+            files, err = await AlistHelper.list_files_with_error(client, payload.url, token, payload.path or "/", refresh=payload.refresh)
+            if err and _is_refreshable_token_error(err):
+                token, login_err = await get_source_token(client, payload.url, username, password, force_refresh=True)
+                if not token:
+                    raise HTTPException(status_code=400, detail=login_err or "Login failed")
+                files, err = await AlistHelper.list_files_with_error(client, payload.url, token, payload.path or "/", refresh=payload.refresh)
         if err:
             raise HTTPException(status_code=502, detail=err)
 
@@ -1779,6 +2381,73 @@ async def get_stream_health(window_sec: int = 600):
     return payload
 
 
+def _canary_path_for_source(source: str) -> str:
+    instance = alist_instances.get(source) or {}
+    conf = instance.get("conf", {})
+    explicit = str(conf.get("playback_canary_path") or conf.get("canary_path") or "").strip()
+    if explicit:
+        return _normalize_media_path(explicit)
+
+    for media in video_pool:
+        if str(media.get("source") or "") == source and str(media.get("path") or ""):
+            return _normalize_media_path(str(media.get("path")))
+
+    root_path = str(conf.get("root_path") or "").strip()
+    if root_path:
+        return _normalize_media_path(root_path)
+    return "/"
+
+
+@app.get("/v1/playback/canary")
+async def playback_canary():
+    results = []
+    if shared_http_client is None:
+        return {
+            "ok": False,
+            "error_type": "upstream_unavailable",
+            "message": "HTTP client not initialized",
+            "sources": [],
+        }
+
+    for source in sorted(alist_instances.keys()):
+        path = _canary_path_for_source(source)
+        resolved = await resolve_media_playback(source, path, evict_on_not_found=False)
+        item = {
+            "source": source,
+            "driver": _source_driver(source),
+            "path_hash": _path_hash(path),
+            "resolve_status": resolved.status,
+            "mode": resolved.mode,
+            "error_type": resolved.error_type,
+            "message": resolved.message[:240],
+            "probe_status": None,
+            "range_ok": False,
+        }
+
+        if resolved.status == "ok":
+            headers = dict(resolved.headers or {})
+            headers["Range"] = "bytes=0-0"
+            try:
+                resp = await shared_http_client.get(
+                    resolved.url,
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=12.0,
+                )
+                item["probe_status"] = resp.status_code
+                item["range_ok"] = resp.status_code in (200, 206)
+            except httpx.HTTPError as e:
+                item["error_type"] = "upstream_unavailable"
+                item["message"] = str(e)[:240]
+
+        results.append(item)
+
+    return {
+        "ok": bool(results) and all(bool(item.get("range_ok")) for item in results),
+        "sources": results,
+    }
+
+
 @app.post("/v1/stream/prune_stale")
 async def prune_stale_stream_entries(sample_size: int = 120):
     result = await _prune_stale_media_once(sample_size)
@@ -1847,6 +2516,7 @@ async def delete_folder_target(payload: FolderTargetDeleteModel):
     dir_path = _normalize_media_path(payload.path)
     if source_name not in alist_instances:
         raise HTTPException(status_code=404, detail="source not found")
+    _raise_if_readonly_source(source_name, "delete_folder", dir_path)
 
     instance = alist_instances[source_name]
     conf = instance.get('conf', {})
@@ -1906,10 +2576,11 @@ async def get_transcode_capabilities():
 
 @app.get("/v1/get_video")
 async def get_random_video(request: Request):
-    if not video_pool:
+    candidates = _random_video_candidates()
+    if not candidates:
         asyncio.create_task(request_reload(reason="empty_pool", dedupe=True))
         raise HTTPException(status_code=503, detail="Initializing")
-    media = random.choice(video_pool)
+    media = random.choice(candidates)
     return build_media_response(request, media)
 
 def build_media_response(request: Request, media: dict):
@@ -1919,13 +2590,14 @@ def build_media_response(request: Request, media: dict):
     # (e.g. app served over HTTPS while uvicorn sees HTTP internally).
     stream_url = f"/v1/stream?source={encoded_source}&path={encoded_path}"
     transcode_url = f"/v1/transcode?source={encoded_source}&path={encoded_path}"
+    hls_url = f"/v1/hls/playlist?source={encoded_source}&path={encoded_path}"
     download_url = f"/v1/download?source={encoded_source}&path={encoded_path}"
     lower_path = media['path'].lower()
     is_native = lower_path.endswith(NATIVE_FORMATS)
     # Mobile-risky formats: often unstable as direct play in mobile browsers.
     mobile_risky = lower_path.endswith((".ts", ".flv", ".wmv", ".m2ts"))
     return {
-        "url": stream_url, "transcode_url": transcode_url, "download_url": download_url,
+        "url": stream_url, "transcode_url": transcode_url, "hls_url": hls_url, "download_url": download_url,
         "source": media['source'], "raw_path": media['path'], "img_url": media.get('thumb') or "/image/no_preview.png",
         "type": media.get('type', 'video'), "recommend_transcode": not is_native,
         "mobile_risky": mobile_risky,
@@ -1941,6 +2613,30 @@ def _evict_media_from_pool(source: str, path: str) -> None:
     if after != before:
         stream_counters["evicted_stale"] = int(stream_counters.get("evicted_stale", 0)) + (before - after)
         print(f"Evicted stale media from pool: source={source}, path={path}")
+
+
+def _sources_with_consecutive_failures(limit: int = 3, window_sec: int = 600) -> set[str]:
+    cutoff = time.time() - max(60, int(window_sec))
+    relevant = [evt for evt in stream_events if float(evt.get("ts", 0.0)) >= cutoff]
+    blocked: set[str] = set()
+    sources = {str(evt.get("source") or "") for evt in relevant if evt.get("source")}
+    for source in sources:
+        source_events = [evt for evt in relevant if str(evt.get("source") or "") == source]
+        tail = source_events[-max(1, int(limit)):]
+        if len(tail) >= limit and all(not evt.get("ok") for evt in tail):
+            blocked.add(source)
+    return blocked
+
+
+def _random_video_candidates() -> List[Dict[str, str]]:
+    blocked_sources = _sources_with_consecutive_failures()
+    if not blocked_sources:
+        return list(video_pool)
+    candidates = [
+        media for media in video_pool
+        if str(media.get("source") or "") not in blocked_sources
+    ]
+    return candidates or list(video_pool)
 
 
 def _source_clean_base_url(source: str) -> str:
@@ -1982,20 +2678,177 @@ def _is_path_in_any_random_scope(path: str) -> bool:
 
 
 async def _resolve_media_raw_url(source: str, path: str, evict_on_not_found: bool = True) -> str:
+    result = await resolve_media_playback(source, path, evict_on_not_found=evict_on_not_found)
+    _raise_for_resolve_result(result)
+    return result.url
+
+
+def _source_driver(source: str) -> str:
+    instance = alist_instances.get(source) or {}
+    conf = instance.get("conf", {})
+    driver = conf.get("driver") or conf.get("type") or conf.get("driver_name")
+    return _normalize_source_driver_value(driver)
+
+
+def _is_link_generation_error(message: Optional[str]) -> bool:
+    msg = str(message or "").lower()
+    return (
+        "failed link" in msg
+        or "failed get link" in msg
+        or "redirect failed" in msg
+    )
+
+
+def _build_alist_proxy_url(clean_base_url: str, path: str) -> str:
+    encoded = urllib.parse.quote(_normalize_media_path(path), safe="/")
+    return f"{clean_base_url.rstrip('/')}/d{encoded}"
+
+
+def _sanitize_proxy_headers(headers: Dict[str, str]) -> Dict[str, str]:
+    return {
+        str(key): str(value)
+        for key, value in (headers or {}).items()
+        if value is not None and str(key).lower() != "content-type"
+    }
+
+
+def _path_hash(path: str) -> str:
+    return hashlib.sha256(_normalize_media_path(path).encode("utf-8")).hexdigest()[:12]
+
+
+def _resolve_failure_result(
+    source: str,
+    path: str,
+    *,
+    status: str,
+    error_type: str,
+    message: str = "",
+    driver: str = "",
+) -> PlaybackResolveResult:
+    _record_stream_result(
+        False,
+        source,
+        error_type,
+        driver=driver or _source_driver(source),
+        message=message,
+        path=path,
+    )
+    return PlaybackResolveResult(
+        status=status,
+        source=source,
+        path=_normalize_media_path(path),
+        error_type=error_type,
+        message=message,
+    )
+
+
+def _raise_for_resolve_result(result: PlaybackResolveResult) -> None:
+    if result.status == "ok":
+        return
+
+    status_map = {
+        "source_not_found": 404,
+        "not_found": 404,
+        "auth_failed": 400,
+        "http_client_not_ready": 503,
+        "upstream_unavailable": 502,
+    }
+    message = result.message or result.error_type or "stream resolve failed"
+    detail = {
+        "error_type": result.error_type or result.status,
+        "message": message,
+        "source": result.source,
+        "path_hash": _path_hash(result.path),
+    }
+    raise HTTPException(status_code=status_map.get(result.status, 502), detail=detail)
+
+
+MEDIA_FORWARD_HEADERS = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control"]
+
+
+def _forward_media_headers(headers: httpx.Headers) -> Dict[str, str]:
+    forward = {}
+    for key in MEDIA_FORWARD_HEADERS:
+        value = headers.get(key)
+        if value:
+            forward[key] = value
+    return forward
+
+
+async def resolve_media_playback(
+    source: str,
+    path: str,
+    evict_on_not_found: bool = True,
+) -> PlaybackResolveResult:
     probe_path = _normalize_media_path(path)
+    driver = _source_driver(source)
     if source not in alist_instances:
-        _record_stream_result(False, source, "source_not_found")
-        raise HTTPException(status_code=404, detail="Source not found")
+        return _resolve_failure_result(
+            source,
+            probe_path,
+            status="source_not_found",
+            error_type="source_not_found",
+            message="Source not found",
+            driver=driver,
+        )
 
     if shared_http_client is None:
-        _record_stream_result(False, source, "http_client_not_ready")
-        raise HTTPException(status_code=503, detail="HTTP client not initialized")
+        return _resolve_failure_result(
+            source,
+            probe_path,
+            status="http_client_not_ready",
+            error_type="upstream_unavailable",
+            message="HTTP client not initialized",
+            driver=driver,
+        )
 
     instance = alist_instances[source]
-    clean_url = instance['url'].rstrip('/').replace('/dav', '')
     conf = instance.get('conf', {})
     username = str(conf.get('username') or "")
     password = str(conf.get('password') or "")
+
+    if driver == "webdav":
+        resolved_url, err, auth_mode = await WebDavHelper.resolve_media(
+            shared_http_client,
+            instance['url'],
+            username,
+            password,
+            probe_path,
+        )
+        if auth_mode:
+            conf["webdav_auth_mode"] = auth_mode
+        if err:
+            if _is_object_not_found_error(err):
+                if evict_on_not_found:
+                    _evict_media_from_pool(source, probe_path)
+                return _resolve_failure_result(
+                    source,
+                    probe_path,
+                    status="not_found",
+                    error_type="not_found",
+                    message="object not found",
+                    driver=driver,
+                )
+            return _resolve_failure_result(
+                source,
+                probe_path,
+                status="auth_failed" if "auth" in err.lower() else "upstream_unavailable",
+                error_type="auth_failed" if "auth" in err.lower() else "upstream_unavailable",
+                message=err,
+                driver=driver,
+            )
+        _record_stream_result(True, source, driver=driver, path=probe_path)
+        return PlaybackResolveResult(
+            status="ok",
+            url=resolved_url or WebDavHelper.build_url(instance['url'], probe_path),
+            mode="webdav_proxy",
+            source=source,
+            path=probe_path,
+            headers={"User-Agent": WebDavHelper.USER_AGENT},
+            auth=WebDavHelper.get_auth(username, password, auth_mode),
+        )
+
+    clean_url = instance['url'].rstrip('/').replace('/dav', '')
 
     last_err = ""
     # 并发下 OpenList 偶发瞬时失败，做短重试；对象确实不存在则立刻淘汰池中脏条目
@@ -2005,8 +2858,14 @@ async def _resolve_media_raw_url(source: str, path: str, evict_on_not_found: boo
         if err and _is_refreshable_token_error(err):
             token, login_err = await get_source_token(shared_http_client, clean_url, username, password, force_refresh=True)
             if not token:
-                _record_stream_result(False, source, "login_failed")
-                raise HTTPException(status_code=400, detail=login_err or "Login failed")
+                return _resolve_failure_result(
+                    source,
+                    probe_path,
+                    status="auth_failed",
+                    error_type="auth_failed",
+                    message=login_err or "Login failed",
+                    driver=driver,
+                )
             instance['token'] = token
             details, err = await AlistHelper.get_file_details_with_error(shared_http_client, clean_url, token, probe_path)
 
@@ -2019,27 +2878,77 @@ async def _resolve_media_raw_url(source: str, path: str, evict_on_not_found: boo
                     continue
                 if evict_on_not_found:
                     _evict_media_from_pool(source, probe_path)
-                _record_stream_result(False, source, "object_not_found")
-                raise HTTPException(status_code=404, detail="object not found")
+                return _resolve_failure_result(
+                    source,
+                    probe_path,
+                    status="not_found",
+                    error_type="not_found",
+                    message="object not found",
+                    driver=driver,
+                )
+            if _is_link_generation_error(err):
+                proxy_url = _build_alist_proxy_url(clean_url, probe_path)
+                _record_stream_result(
+                    True,
+                    source,
+                    "link_generation_failed",
+                    driver=driver,
+                    message=err,
+                    path=probe_path,
+                )
+                return PlaybackResolveResult(
+                    status="ok",
+                    url=proxy_url,
+                    mode="alist_proxy",
+                    source=source,
+                    path=probe_path,
+                    error_type="link_generation_failed",
+                    message=err,
+                    headers=_sanitize_proxy_headers(AlistHelper.get_headers(token)),
+                )
             if attempt < 2:
                 await asyncio.sleep(0.08 * (2 ** attempt))
                 continue
-            _record_stream_result(False, source, "alist_error")
-            raise HTTPException(status_code=502, detail=err)
+            return _resolve_failure_result(
+                source,
+                probe_path,
+                status="upstream_unavailable",
+                error_type="upstream_unavailable",
+                message=err,
+                driver=driver,
+            )
 
         if details and details.get('raw_url'):
-            _record_stream_result(True, source)
-            return str(details.get('raw_url'))
+            _record_stream_result(True, source, driver=driver, path=probe_path)
+            return PlaybackResolveResult(
+                status="ok",
+                url=str(details.get('raw_url')),
+                mode="raw_url",
+                source=source,
+                path=probe_path,
+            )
 
         last_err = "File unavailable"
         if attempt < 2:
             await asyncio.sleep(0.08 * (2 ** attempt))
             continue
-        _record_stream_result(False, source, "file_unavailable")
-        raise HTTPException(status_code=404, detail="File unavailable")
+        return _resolve_failure_result(
+            source,
+            probe_path,
+            status="not_found",
+            error_type="not_found",
+            message="File unavailable",
+            driver=driver,
+        )
 
-    _record_stream_result(False, source, "resolve_failed")
-    raise HTTPException(status_code=502, detail=last_err or "stream resolve failed")
+    return _resolve_failure_result(
+        source,
+        probe_path,
+        status="upstream_unavailable",
+        error_type="upstream_unavailable",
+        message=last_err or "stream resolve failed",
+        driver=driver,
+    )
 
 
 def _normalize_media_path(path: str) -> str:
@@ -2065,7 +2974,13 @@ def _is_object_not_found_error(message: Optional[str]) -> bool:
         return True
     if "file not found" in msg:
         return True
-    return "not found" in msg and "token" not in msg
+    if "failed to get obj" in msg and ": 404" in msg:
+        return True
+    if "failed get objs" in msg and ": 404" in msg:
+        return True
+    if "not found" in msg and "token" not in msg:
+        return True
+    return "status: 404" in msg
 
 
 def _action_response(operation: str, status: str, message: str, **kwargs):
@@ -2078,6 +2993,21 @@ def _action_response(operation: str, status: str, message: str, **kwargs):
     return body
 
 
+def _raise_if_readonly_source(source_name: str, operation: str, path: str = "") -> None:
+    if _source_driver(source_name) != "webdav":
+        return
+    raise HTTPException(
+        status_code=400,
+        detail=_action_response(
+            operation,
+            "failed",
+            "WebDAV 源当前为只读模式",
+            failed_reason="unsupported_operation",
+            path=path,
+        ),
+    )
+
+
 async def _probe_media_exists(instance: dict, path: str) -> tuple[Optional[bool], Optional[str]]:
     if shared_http_client is None:
         return None, "HTTP client not initialized"
@@ -2088,6 +3018,22 @@ async def _probe_media_exists(instance: dict, path: str) -> tuple[Optional[bool]
     password = str(conf.get('password') or "")
     token = str(instance.get('token') or "")
     query_path = _normalize_media_path(path)
+
+    if _normalize_source_driver_value(conf.get("driver")) == "webdav":
+        _, err, auth_mode = await WebDavHelper.resolve_media(
+            shared_http_client,
+            instance['url'],
+            username,
+            password,
+            query_path,
+        )
+        if auth_mode:
+            conf["webdav_auth_mode"] = auth_mode
+        if not err:
+            return True, None
+        if _is_object_not_found_error(err):
+            return False, None
+        return None, err
 
     details, err = await AlistHelper.get_file_details_with_error(shared_http_client, clean_url, token, query_path)
     if err and _is_refreshable_token_error(err):
@@ -2159,12 +3105,13 @@ async def _verify_move_committed(instance: dict, src_path: str, dst_path: str) -
 
 @app.api_route("/v1/stream", methods=["GET", "HEAD"])
 async def stream_video(request: Request, source: str, path: str):
-    raw_url = await _resolve_media_raw_url(source, path, evict_on_not_found=(request.method != "HEAD"))
+    resolved = await resolve_media_playback(source, path, evict_on_not_found=(request.method != "HEAD"))
+    _raise_for_resolve_result(resolved)
 
     if shared_http_client is None:
         raise HTTPException(status_code=503, detail="HTTP client not initialized")
 
-    proxy_headers = {}
+    proxy_headers = dict(resolved.headers or {})
     range_header = request.headers.get("range")
     if range_header:
         proxy_headers["Range"] = range_header
@@ -2175,64 +3122,130 @@ async def stream_video(request: Request, source: str, path: str):
         if method == "HEAD":
             upstream = await shared_http_client.request(
                 "HEAD",
-                raw_url,
+                resolved.url,
                 headers=proxy_headers,
+                auth=resolved.auth,
                 follow_redirects=True,
                 timeout=30.0,
             )
+            if range_header and (upstream.status_code != 206 or not upstream.headers.get("content-range")):
+                await upstream.aclose()
+                probe_cm = shared_http_client.stream(
+                    "GET",
+                    resolved.url,
+                    headers=proxy_headers,
+                    auth=resolved.auth,
+                    follow_redirects=True,
+                )
+                probe = await probe_cm.__aenter__()
+                forward = _forward_media_headers(probe.headers)
+                status_code = probe.status_code
+                await probe_cm.__aexit__(None, None, None)
+                return Response(status_code=status_code, headers=forward)
 
-            forward = {}
-            for k in ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control"]:
-                v = upstream.headers.get(k)
-                if v:
-                    forward[k] = v
+            forward = _forward_media_headers(upstream.headers)
+            await upstream.aclose()
             return Response(status_code=upstream.status_code, headers=forward)
 
-        req = shared_http_client.build_request(
+        stream_cm = shared_http_client.stream(
             "GET",
-            raw_url,
+            resolved.url,
             headers=proxy_headers,
+            auth=resolved.auth,
+            follow_redirects=True,
         )
-        upstream = await shared_http_client.send(req, stream=True, follow_redirects=True)
+        upstream = await stream_cm.__aenter__()
 
-        forward = {}
-        for k in ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control"]:
-            v = upstream.headers.get(k)
-            if v:
-                forward[k] = v
+        forward = _forward_media_headers(upstream.headers)
 
         async def iter_upstream():
             try:
                 async for chunk in upstream.aiter_bytes():
                     yield chunk
             finally:
-                await upstream.aclose()
+                await stream_cm.__aexit__(None, None, None)
 
         return StreamingResponse(iter_upstream(), status_code=upstream.status_code, headers=forward)
     except httpx.HTTPError as e:
         raise HTTPException(status_code=502, detail=f"upstream stream proxy error: {e}")
 
-@app.get("/v1/transcode")
-async def transcode_video(source: str, path: str):
-    raw_url = await _resolve_media_raw_url(source, path)
+@app.api_route("/v1/transcode", methods=["GET", "HEAD"])
+async def transcode_video(request: Request, source: str, path: str):
+    resolved = await resolve_media_playback(source, path)
+    _raise_for_resolve_result(resolved)
+    if request.method.upper() == "HEAD":
+        return Response(headers={
+            "content-type": "video/mp4",
+            "cache-control": "no-store",
+        })
     acquired = transcode_semaphore._value > 0  # 检查是否有空位
     if not acquired and transcode_semaphore._value <= 0:
         raise HTTPException(status_code=503, detail="转码队列已满，请稍后重试")
     await transcode_semaphore.acquire()
+    input_url = resolved.url
+    input_headers = resolved.headers
+    if _source_driver(source) == "webdav":
+        encoded_source = urllib.parse.quote(source)
+        encoded_path = urllib.parse.quote(path)
+        input_url = f"http://127.0.0.1:8000/v1/stream?source={encoded_source}&path={encoded_path}"
+        input_headers = None
     def guarded_generator():
         try:
-            yield from ffmpeg_transcode_generator(raw_url)
+            yield from ffmpeg_transcode_generator(input_url, headers=input_headers)
         finally:
             transcode_semaphore.release()
     return StreamingResponse(guarded_generator(), media_type="video/mp4")
 
+
+@app.api_route("/v1/hls/playlist", methods=["GET", "HEAD"])
+async def hls_playlist(request: Request, source: str, path: str):
+    if request.method.upper() == "HEAD":
+        resolved = await resolve_media_playback(source, path, evict_on_not_found=False)
+        _raise_for_resolve_result(resolved)
+        return Response(headers={
+            "content-type": "application/vnd.apple.mpegurl",
+            "cache-control": "no-store",
+        })
+
+    try:
+        session_id = await _ensure_hls_session(source, path)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=f"hls playlist generation failed: {e}")
+
+    playlist_path = _hls_playlist_path(session_id)
+    if not os.path.exists(playlist_path):
+        raise HTTPException(status_code=503, detail="hls playlist not ready")
+    return FileResponse(
+        playlist_path,
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/v1/hls/segment/{session}/{name}")
+async def hls_segment(session: str, name: str):
+    if not _is_safe_hls_session_id(session) or not _is_safe_hls_segment_name(name):
+        raise HTTPException(status_code=400, detail="invalid hls segment")
+    info = hls_sessions.get(session)
+    if info:
+        info["last_access"] = time.time()
+    segment_path = _hls_segment_path(session, name)
+    if not os.path.exists(segment_path):
+        raise HTTPException(status_code=404, detail="hls segment not found")
+    return FileResponse(
+        segment_path,
+        media_type="video/mp2t",
+        headers={"Cache-Control": "public, max-age=60"},
+    )
+
 @app.get("/v1/download")
 async def download_video(source: str, path: str):
-    raw_url = await _resolve_media_raw_url(source, path)
+    resolved = await resolve_media_playback(source, path)
+    _raise_for_resolve_result(resolved)
     async def iterfile():
         if shared_http_client is None:
             raise HTTPException(status_code=503, detail="HTTP client not initialized")
-        async with shared_http_client.stream("GET", raw_url, follow_redirects=True) as r:
+        async with shared_http_client.stream("GET", resolved.url, headers=resolved.headers or {}, auth=resolved.auth, follow_redirects=True) as r:
             async for chunk in r.aiter_bytes():
                 yield chunk
     file_name = os.path.basename(path)
@@ -2247,7 +3260,8 @@ async def delete_video(payload: dict):
     if not isinstance(file_path, str) or not file_path:
         raise HTTPException(status_code=400)
     if source_name not in alist_instances:
-        raise HTTPException(status_code=404, detail=_action_response("delete", "failed", "源不存在", failed_reason="source_not_found", path=file_path))
+        raise HTTPException(status_code=404, detail=_action_response("delete", "failed", "源不存在", failed_reason="source_not_found", path=src_path))
+    _raise_if_readonly_source(source_name, "delete", file_path)
     instance = alist_instances[source_name]
     conf = instance.get('conf', {})
     token = instance['token']
@@ -2311,7 +3325,8 @@ async def move_video(payload: dict):
     src_path = str(src_path)
     dst_dir = str(dst_dir)
     if source_name not in alist_instances:
-        raise HTTPException(status_code=404, detail=_action_response("delete", "failed", "源不存在", failed_reason="source_not_found", path=file_path))
+        raise HTTPException(status_code=404, detail=_action_response("delete", "failed", "源不存在", failed_reason="source_not_found", path=src_path))
+    _raise_if_readonly_source(source_name, "move", src_path)
     instance = alist_instances[source_name]
     conf = instance.get('conf', {})
     base_url = instance['url'].rstrip('/').replace('/dav', '')
@@ -2321,7 +3336,7 @@ async def move_video(payload: dict):
 
     src_exists, src_err = await _probe_media_exists(instance, src_path)
     if src_err:
-        raise HTTPException(status_code=502, detail=_action_response("delete", "failed", "源探测失败", failed_reason="probe_failed", path=file_path, detail=src_err))
+        raise HTTPException(status_code=502, detail=_action_response("delete", "failed", "源探测失败", failed_reason="probe_failed", path=src_path, detail=src_err))
     if src_exists is False:
         raise HTTPException(status_code=404, detail=_action_response("move", "failed", "源文件不存在", failed_reason="source_file_missing", src_path=src_path, dst_dir=dst_dir))
 
@@ -2395,6 +3410,7 @@ async def move_video(payload: dict):
 async def rename_file(payload: RenameModel):
     if payload.source not in alist_instances:
         raise HTTPException(status_code=404, detail=_action_response("rename", "failed", "源不存在", failed_reason="source_not_found", src_path=payload.path))
+    _raise_if_readonly_source(payload.source, "rename", payload.path)
     instance = alist_instances[payload.source]
     base_url = instance['url'].rstrip('/').replace('/dav', '')
     url = f"{base_url}/api/fs/rename"
@@ -2438,6 +3454,7 @@ async def rename_file(payload: RenameModel):
 async def make_directory(payload: MkdirModel):
     if payload.source not in alist_instances:
         raise HTTPException(status_code=404)
+    _raise_if_readonly_source(payload.source, "mkdir", payload.path)
     instance = alist_instances[payload.source]
     base_url = instance['url'].rstrip('/').replace('/dav', '')
     url = f"{base_url}/api/fs/mkdir"
@@ -2447,6 +3464,9 @@ async def make_directory(payload: MkdirModel):
         resp = await client.post(url, headers=AlistHelper.get_headers(instance['token']), json=body, timeout=15.0)
         data = resp.json()
         if data.get('code') == 200:
+            parent_path = os.path.dirname(_normalize_media_path(payload.path)) or "/"
+            with suppress(Exception):
+                await AlistHelper.list_files_with_error(client, base_url, instance['token'], parent_path, refresh=True)
             return {"status": "success"}
         raise HTTPException(status_code=500, detail=data.get('message'))
     except HTTPException:
@@ -2456,22 +3476,28 @@ async def make_directory(payload: MkdirModel):
 
 
 @app.get("/v1/browse")
-async def browse_directory(source: str, path: str, unfiltered: bool = False):
+async def browse_directory(source: str, path: str, unfiltered: bool = False, refresh: bool = False):
     if source not in alist_instances: raise HTTPException(status_code=404, detail="Source not found")
     instance = alist_instances[source]
-    clean_url = instance['url'].rstrip('/').replace('/dav', '')
     conf = instance.get('conf', {})
     username = str(conf.get('username') or "")
     password = str(conf.get('password') or "")
+    driver = _source_driver(source)
     async with httpx.AsyncClient() as client:
-        files, err = await AlistHelper.list_files_with_error(client, clean_url, instance['token'], path)
-        if err and _is_refreshable_token_error(err):
-            token, login_err = await get_source_token(client, clean_url, username, password, force_refresh=True)
-            if token:
-                instance['token'] = token
-                files, err = await AlistHelper.list_files_with_error(client, clean_url, token, path)
-            elif login_err:
-                raise HTTPException(status_code=400, detail=login_err)
+        if driver == "webdav":
+            files, err, auth_mode = await WebDavHelper.list_files_with_error(client, instance['url'], username, password, path)
+            if auth_mode:
+                conf["webdav_auth_mode"] = auth_mode
+        else:
+            clean_url = instance['url'].rstrip('/').replace('/dav', '')
+            files, err = await AlistHelper.list_files_with_error(client, clean_url, instance['token'], path, refresh=refresh)
+            if err and _is_refreshable_token_error(err):
+                token, login_err = await get_source_token(client, clean_url, username, password, force_refresh=True)
+                if token:
+                    instance['token'] = token
+                    files, err = await AlistHelper.list_files_with_error(client, clean_url, token, path, refresh=refresh)
+                elif login_err:
+                    raise HTTPException(status_code=400, detail=login_err)
     if err:
         raise HTTPException(status_code=502, detail=err)
     # 获取该源的 selected_paths，用于过滤浏览结果

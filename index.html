@@ -3,14 +3,16 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width,initial-scale=1.0,minimum-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-content">
-    <title>Tikplayer 2.4</title>
+    <title>Tikplayer 2.6</title>
     
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="theme-color" content="#000000">
-    <link rel="manifest" href="/manifest.json">
-    <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest.json?v=2.6-light-icon">
+    <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v=2.6-light-icon">
+    <link rel="icon" type="image/png" sizes="512x512" href="/static/icons/icon-512.png?v=2.6-light-icon">
+    <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=2.6-light-icon">
 
     <script src="/static/hls.min.js"></script>
     <script src="/static/artplayer.js"></script>
@@ -21,21 +23,21 @@
         * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; outline: none; user-select: none; }
         .icon { display:inline-block; width:1em; height:1em; vertical-align:-0.125em; fill:currentColor; }
         .icon-spin { animation:spin 0.8s linear infinite; }
-        body { background: var(--bg); min-height: 100vh; min-height: 100svh; min-height: 100dvh; width: 100%; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: var(--text); display: flex; flex-direction: column; }
+        body { background: var(--bg); min-height: 100vh; min-height: 100svh; min-height: 100dvh; width: 100%; overflow: hidden; overscroll-behavior-x: contain; font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: var(--text); display: flex; flex-direction: column; }
         
         #app-container { flex: 1; position: relative; overflow: hidden; z-index: 1; height: 100dvh; }
         .page { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: none; flex-direction: column; background: var(--bg); overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: calc(var(--nav-height) + env(safe-area-inset-bottom)); }
         .page.active { display: flex; z-index: 10; }
-        #page-play { background: #000; overflow: hidden; padding-bottom: 0; }
+        #page-play { background: #000; overflow: hidden; padding-bottom: 0; overscroll-behavior: contain; }
         
         #player { width: 100%; height: 100%; background: #000; }
         #player.landscape-mode .art-video { object-fit: cover !important; }
         .art-video { object-fit: contain; }
         #image-viewer { width: 100%; height: 100%; display: none; background-size: contain; background-position: center; background-repeat: no-repeat; }
-        .art-controls { display: flex !important; }
-        #click-layer { position: absolute; top:0; left:0; width:100%; height:100%; z-index:15; }
+        .art-bottom { display: none !important; pointer-events: none !important; }
+        #click-layer { position: absolute; top:0; left:0; width:100%; height:100%; z-index:15; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 
-        .right-controls { position: absolute; right: 6px; bottom: calc(var(--nav-height) + env(safe-area-inset-bottom) + 25px); z-index: 20; display: flex; flex-direction: column; gap: 15px; pointer-events: auto; }
+        .right-controls { position: absolute; right: 6px; bottom: calc(var(--nav-height) + env(safe-area-inset-bottom) + 72px); z-index: 1301; display: flex; flex-direction: column; gap: 15px; pointer-events: auto; }
         .control-item { display: flex; flex-direction: column; align-items: center; opacity: 0.9; transition: opacity 0.1s; }
         .control-item:active { opacity: 0.6; transform: scale(0.95); }
         .control-item:focus-visible, .nav-item:focus-visible, .action-item:focus-visible, [role="button"]:focus-visible {
@@ -50,7 +52,7 @@
             position: fixed;
             left: 12px;
             right: 88px;
-            bottom: calc(var(--nav-height) + env(safe-area-inset-bottom) + 22px);
+            bottom: calc(var(--nav-height) + env(safe-area-inset-bottom) + 70px);
             z-index: 1201;
             display: none;
             overflow: hidden;
@@ -63,14 +65,16 @@
             color: rgba(255,255,255,0.95);
             text-shadow: 0 1px 3px rgba(0,0,0,0.85);
         }
-        .progress-container { position: fixed; bottom: calc(var(--nav-height) + env(safe-area-inset-bottom)); left: 0; width: 100%; height: 20px; z-index: 1200; display: flex; align-items: flex-end; cursor: pointer; touch-action: none; }
-        .progress-bg { width: 100%; height: 1px; background: rgba(255,255,255,0.25); position: relative; transition: height 0.2s ease; }
-        .progress-current { height: 100%; width: 0; background: #fff; position: absolute; top: 0; left: 0; }
-        .progress-thumb { width: 8px; height: 8px; background: #fff; border-radius: 50%; position: absolute; right: -4px; top: 50%; transform: translateY(-50%) scale(0); transition: transform 0.2s; box-shadow: 0 0 4px rgba(0,0,0,0.5); }
-        .progress-container:active .progress-bg { height: 4px; background: rgba(255,255,255,0.35); }
-        .progress-container:active .progress-thumb { transform: translateY(-50%) scale(1.5); }
+        .progress-container { --seek-edge-guard: 32px; --seek-right-control-guard: 76px; position: fixed; bottom: calc(var(--nav-height) + env(safe-area-inset-bottom) + 12px); left: 0; right: var(--seek-right-control-guard); width: auto; height: 44px; z-index: 1200; display: flex; align-items: center; padding-inline: var(--seek-edge-guard); cursor: pointer; touch-action: none; overscroll-behavior-x: contain; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+        @media (pointer: coarse) { .progress-container { --seek-edge-guard: 40px; } }
+        .progress-bg { width: 100%; height: 3px; background: rgba(255,255,255,0.25); border-radius: 999px; position: relative; transition: height 0.2s ease; }
+        .progress-current { height: 100%; width: 0; background: #fff; border-radius: inherit; position: absolute; top: 0; left: 0; }
+        .progress-thumb { width: 14px; height: 14px; background: #fff; border-radius: 50%; position: absolute; right: -7px; top: 50%; transform: translateY(-50%) scale(0); transition: transform 0.2s; box-shadow: 0 0 4px rgba(0,0,0,0.5); }
+        .progress-container:active .progress-bg, .progress-container.dragging .progress-bg { height: 4px; background: rgba(255,255,255,0.35); }
+        .progress-container:active .progress-thumb, .progress-container.dragging .progress-thumb { transform: translateY(-50%) scale(1); }
 
         .bottom-nav { position: fixed; bottom: 0; left: 0; width: 100%; height: calc(var(--nav-height) + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); background: linear-gradient(to top, rgba(0,0,0,1), rgba(0,0,0,0.8)); display: flex; align-items: center; justify-content: space-around; z-index: 1000; backdrop-filter: blur(5px); }
+        .seeking-active .bottom-nav { pointer-events: none; }
         .nav-item { display: flex; flex-direction: column; align-items: center; justify-content: center; color: #888; flex: 1; height: 100%; gap: 3px; }
         .nav-item span { font-size: 9px; }
         .nav-item i { font-size: 18px; margin-bottom: 2px; }
@@ -170,7 +174,7 @@
     </style>
 </head>
 <body>
-    <div class="app-brand-badge" id="appBrandBadge">Tikplayer 2.4</div>
+    <div class="app-brand-badge" id="appBrandBadge">Tikplayer 2.6</div>
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none;">
         <symbol id="i-play" viewBox="0 0 384 512"><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80L0 432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></symbol>
         <symbol id="i-home" viewBox="0 0 576 512"><path d="M575.8 255.5c0 18-15 32.1-32 32.1l-32 0 .7 160.2c0 2.7-.2 5.4-.5 8.1l0 16.2c0 22.1-17.9 40-40 40l-16 0c-1.1 0-2.2 0-3.3-.1c-1.4 .1-2.8 .1-4.2 .1L416 512l-24 0c-22.1 0-40-17.9-40-40l0-24 0-64c0-17.7-14.3-32-32-32l-64 0c-17.7 0-32 14.3-32 32l0 64 0 24c0 22.1-17.9 40-40 40l-24 0-31.9 0c-1.5 0-3-.1-4.5-.2c-1.2 .1-2.4 .2-3.6 .2l-16 0c-22.1 0-40-17.9-40-40l0-112c0-.9 0-1.9 .1-2.8l0-69.7-32 0c-18 0-32-14-32-32.1c0-9 3-17 10-24L266.4 8c7-7 15-8 22-8s15 2 21 7L564.8 231.5c8 7 12 15 11 24z"/></symbol>
@@ -207,6 +211,10 @@
                 <div class="control-item" data-action="reload-sources">
                     <div class="control-icon"><svg class="icon" id="reloadIcon"><use href="#i-sync"/></svg></div>
                     <span class="control-text">刷新源</span>
+                </div>
+                <div class="control-item" id="returnRandomControl" data-action="return-random-playback" style="display:none;">
+                    <div class="control-icon" style="background: rgba(43, 138, 62, 0.18); border: 1px solid rgba(43, 138, 62, 0.45);"><svg class="icon" style="font-size:18px;color:#9fd6a2;"><use href="#i-home"/></svg></div>
+                    <span class="control-text">随机</span>
                 </div>
                 <div class="control-item" data-action="toggle-fullscreen"><div class="control-icon"><svg class="icon"><use href="#i-expand"/></svg></div><span class="control-text">全屏</span></div>
                 <div class="control-item" data-action="download-media"><div class="control-icon"><svg class="icon"><use href="#i-download"/></svg></div><span class="control-text">下载</span></div>
@@ -285,8 +293,12 @@
                     <div style="margin-top:10px;border-top:1px solid #222;padding-top:10px;">
                         <div style="display:grid;grid-template-columns: 1fr 1fr; gap:8px;">
                             <input type="text" id="accName" placeholder="备注名">
-                            <input type="text" id="accUrl" placeholder="http://ip:port">
+                            <input type="text" id="accUrl" placeholder="https://alist.example.com">
                         </div>
+                        <select id="accDriver" style="margin-top:8px;background:#111;color:#fff;border:1px solid #333;border-radius:6px;width:100%;padding:8px;">
+                            <option value="openlist">OpenList</option>
+                            <option value="webdav">WebDAV</option>
+                        </select>
                         <input type="text" id="accPath" placeholder="根目录 (默认/)" value="/" style="margin-top:8px;">
                         <div style="display:grid;grid-template-columns: 1fr 1fr; gap:8px; margin-top:8px;">
                             <input type="text" id="accUser" placeholder="用户名">
@@ -366,7 +378,9 @@
         let state = {
             currentTab: 'play', videoStack: [], currentIndex: -1,
             sources: [], currentSource: null, currentPath: '/', 
-            useTranscode: false, quickFolders: [], dp: null, isMuted: true, playMode: 'random', isImagePaused: false,
+            useTranscode: false, quickFolders: [], dp: null, isMuted: true, playMode: 'random', isImagePaused: false, isSeeking: false,
+            randomPlaybackSnapshot: null,
+            fastRate: { active: false, previousRate: 1, pointerId: null },
             archivePath: 'root',
             editFolderId: null, editFolderIdx: -1, editAccountIdx: -1, // 编辑状态索引
             ctxFile: null, // 当前操作的文件
@@ -404,7 +418,7 @@
             }
         };
         let imageTimer = null;
-        let startY=0, startTime=0, pressTimer=null, isLongPressing=false;
+        let startY=0, startTime=0, pressTimer=null;
 
         function debounce(fn, wait = 120) {
             let timer = null;
@@ -428,6 +442,7 @@
         function syncMediaState() {
             state.mediaState.currentIndex = state.currentIndex;
             state.mediaState.player = state.dp;
+            updateReturnRandomVisibility();
         }
 
         function escapeHtml(str) {
@@ -529,6 +544,7 @@
             else if (action === 'toggle-landscape') toggleLandscape();
             else if (action === 'toggle-fullscreen') toggleFullScreen();
             else if (action === 'reload-sources') reloadSources();
+            else if (action === 'return-random-playback') returnToRandomPlayback();
             else if (action === 'switch-tab') switchTab(el.dataset.tab);
             else if (action === 'ctx-play') ctxPlay();
             else if (action === 'ctx-archive') ctxArchive();
@@ -610,10 +626,103 @@
             return source && source.random_enabled !== false;
         }
 
+        function getSourceDriver(source) {
+            const raw = String((source && (source.driver || source.type || source.driver_name)) || "openlist").toLowerCase();
+            return raw === "webdav" || raw === "dav" ? "webdav" : "openlist";
+        }
+
+        function isWebDavSource(source) {
+            return getSourceDriver(source) === "webdav";
+        }
+
+        function getCurrentSourceConfig() {
+            return state.sources.find(s => s.name === state.currentSource) || null;
+        }
+
+        function hasRandomPlaybackSnapshot() {
+            return !!(
+                state.randomPlaybackSnapshot &&
+                Array.isArray(state.randomPlaybackSnapshot.videoStack) &&
+                state.randomPlaybackSnapshot.videoStack.length > 0 &&
+                state.randomPlaybackSnapshot.currentIndex >= 0
+            );
+        }
+
+        function updateReturnRandomVisibility() {
+            const control = document.getElementById('returnRandomControl');
+            if (!control) return;
+            const visible = state.currentTab === 'play' && state.playMode !== 'random' && hasRandomPlaybackSnapshot();
+            control.style.display = visible ? '' : 'none';
+        }
+
+        function updateReadOnlyControls(media = null) {
+            const fileReadonly = isWebDavSource(getCurrentSourceConfig());
+            document.querySelectorAll('[data-action="mkdir-prompt"]').forEach(el => { el.style.display = fileReadonly ? 'none' : ''; });
+            const playbackSource = media && media.source ? state.sources.find(s => s.name === media.source) : getCurrentSourceConfig();
+            const playbackReadonly = isWebDavSource(playbackSource);
+            document.querySelectorAll('[data-action="open-archive-root"], [data-action="delete-current-media"]').forEach(el => { el.style.display = playbackReadonly ? 'none' : ''; });
+            updateReturnRandomVisibility();
+        }
+
+        function captureRandomPlaybackSnapshot() {
+            if (state.randomPlaybackSnapshot || state.playMode !== 'random') return;
+            if (!Array.isArray(state.videoStack) || state.videoStack.length === 0 || state.currentIndex < 0) return;
+            const current = state.videoStack[state.currentIndex];
+            if (!current) return;
+            const video = state.dp && state.dp.video;
+            const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+            state.randomPlaybackSnapshot = {
+                videoStack: state.videoStack.slice(),
+                currentIndex: state.currentIndex,
+                currentTime
+            };
+            updateReturnRandomVisibility();
+        }
+
+        function restoreSnapshotResumeTime(seconds) {
+            const target = Number(seconds);
+            if (!Number.isFinite(target) || target <= 0.5) return;
+            let attempts = 0;
+            const tryRestore = () => {
+                const video = state.dp && state.dp.video;
+                if (!video || !Number.isFinite(video.duration) || video.duration <= 0) {
+                    if (attempts++ < 20) setTimeout(tryRestore, 250);
+                    return;
+                }
+                try {
+                    video.currentTime = Math.min(Math.max(0, target), Math.max(0, video.duration - 0.05));
+                } catch (_) {}
+            };
+            setTimeout(tryRestore, 250);
+        }
+
+        function returnToRandomPlayback() {
+            const snapshot = state.randomPlaybackSnapshot;
+            if (!hasRandomPlaybackSnapshot()) return showToast("没有可返回的随机播放");
+            if (state.abortController.browseFile) state.abortController.browseFile.abort();
+            if (state.abortController.loadNextVideo) state.abortController.loadNextVideo.abort();
+            resetPlayerUI();
+            state.videoStack = snapshot.videoStack.slice();
+            state.currentIndex = Math.min(snapshot.currentIndex, state.videoStack.length - 1);
+            state.playMode = 'random';
+            state.randomPlaybackSnapshot = null;
+            const media = state.videoStack[state.currentIndex];
+            syncMediaState();
+            switchTab('play');
+            if (media) {
+                renderPlayer(media);
+                restoreSnapshotResumeTime(snapshot.currentTime);
+                showToast("已返回随机播放");
+            } else {
+                loadNextVideo(true);
+            }
+        }
+
         function getAccountDraft() {
             return {
                 name: document.getElementById('accName').value.trim(),
                 url: document.getElementById('accUrl').value.trim(),
+                driver: document.getElementById('accDriver').value || 'openlist',
                 username: document.getElementById('accUser').value.trim(),
                 password: document.getElementById('accPass').value,
                 root_path: normalizePath(document.getElementById('accPath').value.trim() || '/'),
@@ -630,6 +739,7 @@
             return {
                 name: source.name,
                 url: (source.url || '').trim(),
+                driver: getSourceDriver(source),
                 username: (source.username || '').trim(),
                 password: source.password || '',
                 root_path: normalizePath(source.root_path || '/'),
@@ -662,7 +772,7 @@
                 const res = await fetch('/v1/source/test-login', {
                     method: 'POST',
                     headers: {'Content-Type':'application/json'},
-                    body: JSON.stringify({url: d.url, username: d.username, password: d.password})
+                    body: JSON.stringify({url: d.url, driver: d.driver, username: d.username, password: d.password})
                 });
                 if (!res.ok) {
                     const err = await res.json().catch(() => ({}));
@@ -681,7 +791,7 @@
             const res = await fetch('/v1/source/dirs', {
                 method: 'POST',
                 headers: {'Content-Type':'application/json'},
-                body: JSON.stringify({url: d.url, username: d.username, password: d.password, path: normalizedPath})
+                body: JSON.stringify({url: d.url, driver: d.driver, username: d.username, password: d.password, path: normalizedPath, refresh: true})
             });
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
@@ -933,6 +1043,7 @@
         function choosePlaybackSource(media, options = {}) {
             const forceDirect = options.forceDirect === true;
             const hasTranscodeUrl = !!(media && media.transcode_url);
+            const hasHlsUrl = !!(media && media.hls_url);
             const hasDirectFailCache = shouldSkipDirectByFailCache(media);
             const decision = playbackPolicy.chooseInitialPlaybackRoute
                 ? playbackPolicy.chooseInitialPlaybackRoute({
@@ -940,25 +1051,55 @@
                     forceDirect,
                     hasDirectFailCache,
                     hasTranscodeUrl,
+                    hasHlsUrl,
                 })
                 : { route: state.useTranscode && !forceDirect && hasTranscodeUrl ? 'transcode' : 'direct' };
-            const route = decision && decision.route === 'transcode' && hasTranscodeUrl ? 'transcode' : 'direct';
+            const route = decision && decision.route === 'hls' && hasHlsUrl
+                ? 'hls'
+                : (decision && decision.route === 'transcode' && hasTranscodeUrl ? 'transcode' : 'direct');
             return {
                 directFailCached: hasDirectFailCache,
                 route,
-                url: route === 'transcode' ? media.transcode_url : media.url,
+                url: route === 'hls' ? media.hls_url : (route === 'transcode' ? media.transcode_url : media.url),
             };
         }
 
-        function getStartupFallbackDecision(activeRoute, playbackStarted, media) {
+        function getStartupFallbackDecision(activeRoute, playbackStarted, media, failureType = '') {
             if (!playbackPolicy.shouldFallbackAfterStartupFailure) {
                 return { action: 'none', markDirectFailure: false };
             }
             return playbackPolicy.shouldFallbackAfterStartupFailure({
                 activeRoute,
                 playbackStarted,
+                hasHlsUrl: !!(media && media.hls_url),
                 hasTranscodeUrl: !!(media && media.transcode_url),
+                failureType,
             });
+        }
+
+        async function probePlaybackUrl(url, route = 'direct') {
+            if (playbackPolicy.shouldPreflightPlaybackRoute && !playbackPolicy.shouldPreflightPlaybackRoute(route)) {
+                return { ok: true, skipped: true };
+            }
+            try {
+                const res = await fetch(url, {
+                    method: 'HEAD',
+                    cache: 'no-store',
+                    headers: { Range: 'bytes=0-0' },
+                });
+                if (res.ok || res.status === 206) return { ok: true };
+                let errorType = '';
+                let message = '';
+                try {
+                    const data = await res.clone().json();
+                    const detail = data && data.detail ? data.detail : data;
+                    errorType = String(detail?.error_type || '');
+                    message = String(detail?.message || '');
+                } catch (_) {}
+                return { ok: false, status: res.status, errorType, message };
+            } catch (err) {
+                return { ok: false, errorType: 'upstream_unavailable', message: String(err && err.message || err || '') };
+            }
         }
 
         function updateMediaNameOverlay(media) {
@@ -982,6 +1123,7 @@
             document.querySelectorAll('.nav-item')[map[tab]].classList.add('active');
             state.currentTab = tab;
             updateBrandBadgeVisibility();
+            updateReturnRandomVisibility();
         }
 
         async function loadNextVideo(isNext = true) {
@@ -997,7 +1139,7 @@
                 media = state.videoStack[target];
                 state.currentIndex = target;
             } else {
-                if(state.playMode === 'folder') {
+                if(state.playMode === 'folder' || state.playMode === 'file') {
                     setLoading(false);
                     return showToast("列表播放完毕");
                 }
@@ -1022,6 +1164,8 @@
         }
 
         function resetPlayerUI() {
+            restoreTemporaryRate('reset-player');
+            state.isSeeking = false;
             clearTimeout(imageTimer); state.isImagePaused = false;
             state.mediaState.playRequestToken += 1;
             state.mediaState.seekInFlight = false;
@@ -1062,12 +1206,13 @@
         Artplayer.RECONNECT_TIME_MAX = 5;
         Artplayer.RECONNECT_SLEEP_TIME = 2000;
 
-        function renderPlayer(media, options = {}) {
+        async function renderPlayer(media, options = {}) {
             const forceDirect = options.forceDirect === true;
             const attempt = Number.isFinite(options.attempt) ? options.attempt : 0;
             const playerDiv = document.getElementById('player');
             const imgDiv = document.getElementById('image-viewer');
             updateMediaNameOverlay(media);
+            updateReadOnlyControls(media);
             if(media.type === 'image') {
                 state.mediaState.disableSeekReason = '当前为图片';
                 imgDiv.style.backgroundImage = `url('${media.url}')`;
@@ -1096,6 +1241,39 @@
                 });
                 reportPlaybackDebug(playAttemptId, 'start', media, url, activeRoute);
 
+                const preflight = await probePlaybackUrl(url, activeRoute);
+                if (playToken !== state.mediaState.playRequestToken) return;
+                if (!preflight.ok && preflight.errorType) {
+                    const fallbackDecision = getStartupFallbackDecision(
+                        activeRoute,
+                        playbackStarted,
+                        media,
+                        preflight.errorType
+                    );
+                    reportPlaybackDebug(
+                        playAttemptId,
+                        'preflight_fail',
+                        media,
+                        `${preflight.errorType}:${preflight.status || ''}`,
+                        activeRoute
+                    );
+                    if (fallbackDecision.markDirectFailure) {
+                        markDirectFailCache(media);
+                    }
+                    if (fallbackDecision.action === 'terminal') {
+                        showToast('当前资源解析失败，自动下一条');
+                        loadNextVideo(true);
+                        return;
+                    }
+                    if (fallbackDecision.action === 'fallback') {
+                        const nextRoute = fallbackDecision.nextRoute === 'hls' ? 'hls' : (fallbackDecision.nextRoute === 'transcode' ? 'transcode' : 'direct');
+                        showToast(nextRoute === 'direct' ? '备用链路异常，自动切换原始流' : '直放异常，自动切换备用链路');
+                        resetPlayerUI();
+                        renderPlayer(media, { forceDirect: nextRoute === 'direct', attempt: attempt + 1 });
+                        return;
+                    }
+                }
+
                 // 仅在视频尚未开始播放时才触发恢复（参考 LibreTV 架构）
                 const recoverPlayback = (reason) => {
                     if (recovered) return;
@@ -1113,15 +1291,15 @@
                         if (fallbackDecision.markDirectFailure) {
                             markDirectFailCache(media);
                         }
-                        const nextRoute = fallbackDecision.nextRoute === 'transcode' ? 'transcode' : 'direct';
+                        const nextRoute = fallbackDecision.nextRoute === 'hls' ? 'hls' : (fallbackDecision.nextRoute === 'transcode' ? 'transcode' : 'direct');
                         reportPlaybackDebug(
                             playAttemptId,
-                            nextRoute === 'transcode' ? 'fallback_transcode' : 'fallback_direct',
+                            nextRoute === 'direct' ? 'fallback_direct' : `fallback_${nextRoute}`,
                             media,
                             reason,
                             activeRoute
                         );
-                        showToast(nextRoute === 'transcode' ? '直放异常，自动切换转码' : '转码流加载异常，自动切换原始流');
+                        showToast(nextRoute === 'direct' ? '备用链路异常，自动切换原始流' : '直放异常，自动切换备用链路');
                         resetPlayerUI();
                         renderPlayer(media, { forceDirect: nextRoute === 'direct', attempt: attempt + 1 });
                         return;
@@ -1134,7 +1312,7 @@
                         return;
                     }
 
-                    reportPlaybackDebug(playAttemptId, 'fail_next', media, String(reason || ''), useTranscodeNow ? 'transcode' : 'direct');
+                    reportPlaybackDebug(playAttemptId, 'fail_next', media, String(reason || ''), activeRoute);
                     console.warn(`[play:${playAttemptId}] fail->next`, reason, { activeRoute, recovered, playbackStarted });
                     showToast("当前资源加载失败，自动下一条");
                     loadNextVideo(true);
@@ -1142,7 +1320,7 @@
 
                 // Direct playback can hang before `playing` without a hard error.
                 // In automatic mode, fall back to transcoding after startup timeout.
-                if (activeRoute === 'direct' && media.transcode_url) {
+                if (activeRoute === 'direct' && (media.hls_url || media.transcode_url)) {
                     startupFallbackTimer = setTimeout(() => {
                         if (recovered) return;
                         if (playToken !== state.mediaState.playRequestToken) return;
@@ -1157,14 +1335,14 @@
                     }, 7000);
                 }
 
-                const isHls = /\.m3u8(\?|$)/i.test(url);
+                const isHls = activeRoute === 'hls' || /\.m3u8(\?|$)/i.test(url);
                 state.dp = new Artplayer({
                     container: playerDiv,
                     url: url,
                     autoplay: true,
                     loop: false,
                     muted: state.isMuted,
-                    poster: media.img_url,
+                    poster: media.img_url || '',
                     setting: true,
                     volume: 0.7,
                     fullscreenWeb: true,
@@ -1301,7 +1479,7 @@
                     state.dp.video.addEventListener('canplay', () => {
                         clearStallTimer();
                         if (playToken !== state.mediaState.playRequestToken) return;
-                        reportPlaybackDebug(playAttemptId, 'canplay', media, '', useTranscodeNow ? 'transcode' : 'direct');
+                        reportPlaybackDebug(playAttemptId, 'canplay', media, '', activeRoute);
                         console.info(`[play:${playAttemptId}] canplay`);
                         // keep loading until actual 'playing' event on mobile/slow starts
                         state.dp.play().catch(() => {
@@ -1315,7 +1493,7 @@
                         clearStallTimer();
                         if (startupFallbackTimer) { clearTimeout(startupFallbackTimer); startupFallbackTimer = null; }
                         playbackStarted = true;
-                        reportPlaybackDebug(playAttemptId, 'playing', media, '', useTranscodeNow ? 'transcode' : 'direct');
+                        reportPlaybackDebug(playAttemptId, 'playing', media, '', activeRoute);
                         console.info(`[play:${playAttemptId}] playing`);
                         setLoading(false);
                     }, { once: true });
@@ -1329,12 +1507,12 @@
                         setLoading(false);
                     });
                     state.dp.video.addEventListener('waiting', () => {
-                        reportPlaybackDebug(playAttemptId, 'waiting', media, '', useTranscodeNow ? 'transcode' : 'direct');
+                        reportPlaybackDebug(playAttemptId, 'waiting', media, '', activeRoute);
                         console.warn(`[play:${playAttemptId}] waiting`);
                         scheduleSoftRecover('waiting');
                     });
                     state.dp.video.addEventListener('stalled', () => {
-                        reportPlaybackDebug(playAttemptId, 'stalled', media, '', useTranscodeNow ? 'transcode' : 'direct');
+                        reportPlaybackDebug(playAttemptId, 'stalled', media, '', activeRoute);
                         console.warn(`[play:${playAttemptId}] stalled`);
                         scheduleSoftRecover('stalled');
                     });
@@ -1357,7 +1535,7 @@
                             return;
                         }
                         const mediaError = state.dp && state.dp.video ? state.dp.video.error : null;
-                        reportPlaybackDebug(playAttemptId, 'video_error', media, mediaError ? `video-error-${mediaError.code}` : 'video-error', useTranscodeNow ? 'transcode' : 'direct');
+                        reportPlaybackDebug(playAttemptId, 'video_error', media, mediaError ? `video-error-${mediaError.code}` : 'video-error', activeRoute);
                         recoverPlayback(mediaError ? `video-error-${mediaError.code}` : 'video-error');
                     });
 
@@ -1409,19 +1587,21 @@
             btn.disabled = (cur === '/');
         }
 
-        async function browseFile(source, path) {
+        async function browseFile(source, path, options = {}) {
             const signal = refreshAbortController('browseFile');
             const requestToken = ++state.uiState.browseRequestToken;
             const el = document.getElementById('fileList');
             el.innerHTML = '<div style="text-align:center;padding:20px;color:#666;">加载中...</div>';
             try {
-                const res = await fetch(`/v1/browse?source=${encodeURIComponent(source)}&path=${encodeURIComponent(path)}`, { signal });
+                const refreshParam = options.refresh ? '&refresh=true' : '';
+                const res = await fetch(`/v1/browse?source=${encodeURIComponent(source)}&path=${encodeURIComponent(path)}${refreshParam}`, { signal });
                 if (requestToken !== state.uiState.browseRequestToken) return;
                 const files = await res.json();
                 state.currentFileList = files;
                 document.getElementById('breadcrumb').innerText = path;
                 updateGoUpButtonState(path);
                 renderFileList();
+                updateReadOnlyControls();
             } catch(e) {
                 if (e.name === 'AbortError') return;
                 el.innerHTML = '加载失败';
@@ -1432,6 +1612,8 @@
             e.preventDefault();
             state.ctxFile = { path, isDir };
             document.getElementById('contextTitle').innerText = path.split('/').pop();
+            const readonly = isWebDavSource(getCurrentSourceConfig());
+            document.querySelectorAll('#fileContextMenu [data-action="ctx-archive"], #fileContextMenu [data-action="ctx-rename"], #fileContextMenu [data-action="ctx-delete"]').forEach(el => { el.style.display = readonly ? 'none' : ''; });
             document.getElementById('fileContextMenu').classList.add('open');
         }
         function closeContextMenu() { document.getElementById('fileContextMenu').classList.remove('open'); }
@@ -1500,7 +1682,7 @@
                     const err = await res.json().catch(() => ({}));
                     return showToast(err.detail || '创建失败');
                 }
-                await browseFile(state.currentSource, state.currentPath);
+                await browseFile(state.currentSource, state.currentPath, { refresh: true });
                 showToast('创建成功');
             } catch (e) {
                 showToast('网络错误');
@@ -1608,7 +1790,7 @@
                 title.innerHTML = `<span data-action="archive-back-root"><svg class="icon" style="margin-right:8px;"><use href="#i-arrow-left"/></svg>${escapeHtml(state.archivePath.split('/').pop())}</span>`;
                 try {
                     const currentMedia = state.ctxMoveTarget || state.videoStack[state.currentIndex];
-                    const res = await fetch(`/v1/browse?source=${encodeURIComponent(currentMedia.source)}&path=${encodeURIComponent(state.archivePath)}&unfiltered=true`);
+                    const res = await fetch(`/v1/browse?source=${encodeURIComponent(currentMedia.source)}&path=${encodeURIComponent(state.archivePath)}&unfiltered=true&refresh=true`);
                     const files = await res.json();
                     const subFolders = sortArchiveSubFoldersByRecent(currentMedia.source, files.filter(f => f.is_dir));
                     grid.innerHTML = subFolders.map(f => `<div class="slot-btn" data-action="archive-move" data-path="${encodeURIComponent(f.path || '')}" data-name="${encodeURIComponent(f.name || '')}"><span class="slot-icon">📂</span><span class="slot-name">${escapeHtml(f.name || '')}</span></div>`).join('');
@@ -1732,6 +1914,7 @@
             const sourcePaths = (s.selected_paths && s.selected_paths.length ? s.selected_paths : [s.root_path || '/']).map(p => normalizePath(p));
             document.getElementById('accName').value = s.name;
             document.getElementById('accUrl').value = s.url;
+            document.getElementById('accDriver').value = getSourceDriver(s);
             document.getElementById('accPath').value = sourcePaths[0] || normalizePath(s.root_path || '/');
             document.getElementById('accUser').value = s.username;
             document.getElementById('accPass').value = s.password;
@@ -1745,6 +1928,7 @@
         function cancelEditAccount() {
              document.getElementById('accName').value = ""; document.getElementById('accUrl').value = "";
              document.getElementById('accPath').value = "/"; document.getElementById('accUser').value = ""; document.getElementById('accPass').value = "";
+             document.getElementById('accDriver').value = "openlist";
              document.getElementById('accRandomEnabled').checked = true;
              document.getElementById('btnSaveAccount').innerText = "添加账号";
              document.getElementById('btnCancelEditAccount').style.display = "none";
@@ -1788,7 +1972,7 @@
                 <div class="account-item">
                     <div class="account-main">
                         <div class="account-name">${escapeHtml(s.name || '')}<span class="account-random-tag ${isRandomEnabled(s) ? 'account-random-on' : 'account-random-off'}">${isRandomEnabled(s) ? '随机开' : '随机关'}</span></div>
-                        <div class="account-url">${escapeHtml(s.url || '')}</div>
+                        <div class="account-url">[${escapeHtml(getSourceDriver(s).toUpperCase())}] ${escapeHtml(s.url || '')}</div>
                     </div>
                     <div class="account-actions">
                         <button type="button" class="account-btn account-btn-edit" data-action="settings-account-edit" data-index="${i}">编辑</button>
@@ -1963,6 +2147,12 @@
                     showToast(`已加入刷新队列 (队列:${queueSize})`);
                     await fetchSources();
                     renderSourceTabs();
+                    if (state.currentTab === 'files' && state.currentSource) {
+                        await browseFile(state.currentSource, state.currentPath || '/', { refresh: true });
+                    }
+                    if (document.getElementById('archiveDrawer').classList.contains('open')) {
+                        renderArchiveDrawer();
+                    }
                 }
             } catch(e) {
                 showToast('网络错误');
@@ -2016,21 +2206,169 @@
                 if (expectedIndex !== state.currentIndex) return;
                 state.videoStack.push(next);
                 const preloadSelection = choosePlaybackSource(next);
-                fetch(preloadSelection.url, { headers: { 'Range': 'bytes=0-1024000' } }).catch(() => {});
+                if (preloadSelection.route === 'direct') {
+                    fetch(preloadSelection.url, { headers: { 'Range': 'bytes=0-1024000' } }).catch(() => {});
+                } else if (preloadSelection.route === 'hls') {
+                    fetch(preloadSelection.url).catch(() => {});
+                }
             } catch (e) {
             } finally {
                 state.mediaState.preloadInFlight = false;
             }
         }
-        function initPlayerControls() { const layer = document.getElementById('click-layer'); layer.addEventListener('touchstart', e => { startY = e.touches[0].clientY; startTime = Date.now(); state.isLongPressing = false; pressTimer = setTimeout(() => { if(state.dp && state.dp.video && !state.dp.video.paused) { state.dp.speed(3); showToast("3倍速"); state.isLongPressing = true; } }, 500); }); layer.addEventListener('touchmove', e => { if(Math.abs(e.touches[0].clientY - startY) > 10) clearTimeout(pressTimer); }); layer.addEventListener('touchend', e => { clearTimeout(pressTimer); if(state.isLongPressing) { if(state.dp) state.dp.speed(1); state.isLongPressing = false; return; } const diff = startY - e.changedTouches[0].clientY; if(Date.now() - startTime < 300 && Math.abs(diff) > 50) { if(diff > 0) loadNextVideo(true); else loadNextVideo(false); } else if (Date.now() - startTime < 300 && Math.abs(diff) < 10) { const current = state.videoStack[state.currentIndex]; if(current && current.type === 'image') { state.isImagePaused = !state.isImagePaused; if(state.isImagePaused) clearTimeout(imageTimer); else startImageTimer(); } else if(state.dp) state.dp.toggle(); } }); }
+        function getPlaybackRate() {
+            if (state.dp && typeof state.dp.playbackRate === 'number') return state.dp.playbackRate;
+            if (state.dp && state.dp.video && Number.isFinite(state.dp.video.playbackRate)) return state.dp.video.playbackRate;
+            return 1;
+        }
+
+        function setPlaybackRate(rate) {
+            if (!Number.isFinite(rate) || rate <= 0) return;
+            if (state.dp && 'playbackRate' in state.dp) {
+                try { state.dp.playbackRate = rate; } catch (_) {}
+            }
+            if (state.dp && state.dp.video) {
+                try { state.dp.video.playbackRate = rate; } catch (_) {}
+            } else if (state.dp && typeof state.dp.speed === 'function') {
+                try { state.dp.speed(rate); } catch (_) {}
+            }
+        }
+
+        function clearPressTimer() {
+            if (pressTimer) {
+                clearTimeout(pressTimer);
+                pressTimer = null;
+            }
+        }
+
+        function restoreTemporaryRate(reason = '') {
+            clearPressTimer();
+            if (!state.fastRate.active) return;
+            const previousRate = state.fastRate.previousRate || 1;
+            state.fastRate.active = false;
+            state.fastRate.pointerId = null;
+            setPlaybackRate(previousRate);
+        }
+
+        function initPlayerControls() {
+            const layer = document.getElementById('click-layer');
+            if (!layer) return;
+
+            const startTemporaryRate = (pointerId = null) => {
+                if (!state.dp || !state.dp.video || state.dp.video.paused || state.isSeeking) return;
+                state.fastRate.previousRate = getPlaybackRate();
+                state.fastRate.pointerId = pointerId;
+                state.fastRate.active = true;
+                setPlaybackRate(3);
+                showToast("3x");
+            };
+
+            const beginPress = (clientY, pointerId = null) => {
+                if (state.isSeeking) return;
+                startY = clientY;
+                startTime = Date.now();
+                restoreTemporaryRate('new-press');
+                pressTimer = setTimeout(() => startTemporaryRate(pointerId), 500);
+            };
+
+            const movePress = (clientY) => {
+                if (Math.abs(clientY - startY) > 10) clearPressTimer();
+            };
+
+            const finishPress = (clientY) => {
+                const wasFastRate = state.fastRate.active;
+                restoreTemporaryRate('finish-press');
+                if (wasFastRate || state.isSeeking) return;
+
+                const diff = startY - clientY;
+                const elapsed = Date.now() - startTime;
+                if (elapsed < 300 && Math.abs(diff) > 50) {
+                    if (diff > 0) loadNextVideo(true);
+                    else loadNextVideo(false);
+                } else if (elapsed < 300 && Math.abs(diff) < 10) {
+                    const current = state.videoStack[state.currentIndex];
+                    if(current && current.type === 'image') {
+                        state.isImagePaused = !state.isImagePaused;
+                        if(state.isImagePaused) clearTimeout(imageTimer);
+                        else startImageTimer();
+                    } else if(state.dp) state.dp.toggle();
+                }
+            };
+
+            if (typeof window.PointerEvent !== 'undefined') {
+                layer.addEventListener('pointerdown', (e) => {
+                    if (state.isSeeking) return;
+                    e.preventDefault();
+                    beginPress(e.clientY, e.pointerId);
+                    if (layer.setPointerCapture) {
+                        try { layer.setPointerCapture(e.pointerId); } catch (_) {}
+                    }
+                }, { passive: false });
+                layer.addEventListener('pointermove', (e) => {
+                    if (state.fastRate.pointerId !== null && e.pointerId !== state.fastRate.pointerId) return;
+                    e.preventDefault();
+                    movePress(e.clientY);
+                }, { passive: false });
+                layer.addEventListener('pointerup', (e) => {
+                    if (state.fastRate.pointerId !== null && e.pointerId !== state.fastRate.pointerId) return;
+                    if (layer.releasePointerCapture) {
+                        try { layer.releasePointerCapture(e.pointerId); } catch (_) {}
+                    }
+                    finishPress(e.clientY);
+                });
+                layer.addEventListener('pointercancel', () => restoreTemporaryRate('pointercancel'));
+                layer.addEventListener('lostpointercapture', () => restoreTemporaryRate('lostpointercapture'));
+            }
+
+            layer.addEventListener('touchstart', e => {
+                if (typeof window.PointerEvent !== 'undefined') return;
+                if (!e.touches || !e.touches[0] || state.isSeeking) return;
+                e.preventDefault();
+                beginPress(e.touches[0].clientY);
+            }, { passive: false });
+            layer.addEventListener('touchmove', e => {
+                if (typeof window.PointerEvent !== 'undefined') return;
+                if (!e.touches || !e.touches[0]) return;
+                e.preventDefault();
+                movePress(e.touches[0].clientY);
+            }, { passive: false });
+            layer.addEventListener('touchend', e => {
+                if (typeof window.PointerEvent !== 'undefined') return;
+                const touch = e.changedTouches && e.changedTouches[0];
+                finishPress(touch ? touch.clientY : startY);
+            });
+            layer.addEventListener('touchcancel', () => restoreTemporaryRate('touchcancel'));
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) restoreTemporaryRate('visibilitychange');
+            });
+            window.addEventListener('pagehide', () => restoreTemporaryRate('pagehide'));
+            window.addEventListener('blur', () => restoreTemporaryRate('blur'));
+        }
         function initKeyboard() { window.addEventListener('keydown', e => { if(state.currentTab!=='play')return; if(["Space","ArrowUp","ArrowDown"].includes(e.code)) e.preventDefault(); switch(e.code) { case 'Space': if(state.dp) state.dp.toggle(); break; case 'ArrowUp': loadNextVideo(false); break; case 'ArrowDown': loadNextVideo(true); break; } }); }
         function initProgressBar() {
             const bar = document.getElementById('progressBar');
+            const rail = bar.querySelector('.progress-bg');
             const cur = document.getElementById('progressCurrent');
             let dragging = false;
             let activePointerId = null;
             let pendingProgress = null;
             let lastWarnAt = 0;
+            let lastSeekPointerEndAt = 0;
+
+            const getSeekRailRect = () => {
+                const target = rail || bar;
+                return target.getBoundingClientRect();
+            };
+
+            const isSafeSeekStart = (clientX) => {
+                const rect = getSeekRailRect();
+                return clientX >= rect.left && clientX <= rect.right;
+            };
+
+            const setSeekingUiActive = (active) => {
+                document.body.classList.toggle('seeking-active', active);
+            };
 
             const warnOnce = (message) => {
                 if (Date.now() - lastWarnAt > 1000) {
@@ -2054,7 +2392,7 @@
             };
 
             const progressFromClientX = (clientX) => {
-                const rect = bar.getBoundingClientRect();
+                const rect = getSeekRailRect();
                 if (!rect.width) return 0;
                 return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
             };
@@ -2146,22 +2484,49 @@
                 }
             };
 
-            const beginDrag = (clientX, pointerId = null) => {
-                if (!canSeekNow()) return;
+            const beginDrag = (clientX, pointerId = null, allowEdgeStart = false) => {
+                if (!allowEdgeStart && !isSafeSeekStart(clientX)) return false;
+                if (!canSeekNow()) return false;
+                restoreTemporaryRate('seek-start');
                 dragging = true;
+                state.isSeeking = true;
                 activePointerId = pointerId;
+                bar.classList.add('dragging');
+                setSeekingUiActive(true);
                 previewAt(clientX);
+                return true;
             };
 
             const endDrag = (clientX = null) => {
                 if (!dragging) return;
                 if (typeof clientX === 'number') previewAt(clientX);
+                lastSeekPointerEndAt = Date.now();
                 dragging = false;
+                state.isSeeking = false;
                 activePointerId = null;
+                bar.classList.remove('dragging');
+                setSeekingUiActive(false);
                 commitPendingSeek();
             };
 
+            const cancelDrag = () => {
+                dragging = false;
+                state.isSeeking = false;
+                activePointerId = null;
+                pendingProgress = null;
+                bar.classList.remove('dragging');
+                setSeekingUiActive(false);
+            };
+
+            const cancelDragOnPageExit = () => cancelDrag();
+
             bar.addEventListener('click', (e) => {
+                if (Date.now() - lastSeekPointerEndAt < 350) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    return;
+                }
+                if (!isSafeSeekStart(e.clientX)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 if (dragging) return;
@@ -2172,6 +2537,7 @@
             const supportsPointer = typeof window.PointerEvent !== 'undefined';
             if (supportsPointer) {
                 bar.addEventListener('pointerdown', (e) => {
+                    if (!isSafeSeekStart(e.clientX)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     beginDrag(e.clientX, e.pointerId);
@@ -2185,36 +2551,65 @@
                     if (!dragging) return;
                     if (activePointerId !== null && e.pointerId !== activePointerId) return;
                     e.preventDefault();
+                    e.stopPropagation();
                     previewAt(e.clientX);
                 }, { passive: false });
 
                 const endPointerDrag = (e) => {
+                    if (!dragging) return;
                     if (activePointerId !== null && e && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+                    if (e) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
                     if (bar.releasePointerCapture && activePointerId !== null) {
                         try { bar.releasePointerCapture(activePointerId); } catch (_) {}
                     }
                     endDrag(e && typeof e.clientX === 'number' ? e.clientX : null);
                 };
+                const cancelPointerDrag = (e) => {
+                    if (!dragging) return;
+                    if (activePointerId !== null && e && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+                    if (e) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
+                    cancelDrag();
+                };
                 window.addEventListener('pointerup', endPointerDrag);
-                window.addEventListener('pointercancel', endPointerDrag);
+                window.addEventListener('pointercancel', cancelPointerDrag);
+                bar.addEventListener('lostpointercapture', cancelPointerDrag);
+                document.addEventListener('visibilitychange', () => {
+                    if (document.hidden) cancelDragOnPageExit();
+                });
+                window.addEventListener('pagehide', cancelDragOnPageExit);
+                window.addEventListener('blur', cancelDragOnPageExit);
                 return;
             }
 
             // Mouse/touch fallback for browsers without pointer events
             bar.addEventListener('mousedown', (e) => {
+                if (!isSafeSeekStart(e.clientX)) return;
                 e.preventDefault();
+                e.stopPropagation();
                 beginDrag(e.clientX);
             });
             window.addEventListener('mousemove', (e) => {
                 if (!dragging) return;
+                e.preventDefault();
+                e.stopPropagation();
                 previewAt(e.clientX);
-            });
+            }, { passive: false });
             window.addEventListener('mouseup', (e) => {
+                if (!dragging) return;
+                e.preventDefault();
+                e.stopPropagation();
                 endDrag(e.clientX);
-            });
+            }, { passive: false });
 
             bar.addEventListener('touchstart', (e) => {
                 if (!e.touches || !e.touches[0]) return;
+                if (!isSafeSeekStart(e.touches[0].clientX)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 beginDrag(e.touches[0].clientX);
@@ -2222,20 +2617,68 @@
             bar.addEventListener('touchmove', (e) => {
                 if (!dragging || !e.touches || !e.touches[0]) return;
                 e.preventDefault();
+                e.stopPropagation();
                 previewAt(e.touches[0].clientX);
             }, { passive: false });
-            bar.addEventListener('touchend', () => {
+            bar.addEventListener('touchend', (e) => {
+                if (!dragging) return;
+                e.preventDefault();
+                e.stopPropagation();
                 endDrag();
-            }, { passive: true });
-            bar.addEventListener('touchcancel', () => {
-                endDrag();
-            }, { passive: true });
+            }, { passive: false });
+            bar.addEventListener('touchcancel', (e) => {
+                if (!dragging) return;
+                e.preventDefault();
+                e.stopPropagation();
+                cancelDrag();
+            }, { passive: false });
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) cancelDragOnPageExit();
+            });
+            window.addEventListener('pagehide', cancelDragOnPageExit);
+            window.addEventListener('blur', cancelDragOnPageExit);
         }
         function renderSourceTabs() { document.getElementById('sourceTabs').innerHTML = state.sources.map(s => `<div class="source-chip ${s.name === state.currentSource ? 'active' : ''}" data-action="change-source" data-source="${encodeURIComponent(s.name || '')}">${escapeHtml(s.name || '')}</div>`).join(''); initA11yButtons(); }
         function changeSource(name) { state.currentSource = name; const src = state.sources.find(s => s.name === name); const startPath = (src && src.selected_paths && src.selected_paths.length) ? src.selected_paths[0] : (src && src.root_path ? src.root_path : '/'); state.currentPath = startPath; renderSourceTabs(); updateGoUpButtonState(startPath); browseFile(name, startPath); }
-        function onFileClick(path, isDir) { if(isDir) { state.currentPath = path; browseFile(state.currentSource, path); } else { if (state.abortController.browseFile) state.abortController.browseFile.abort(); if (state.abortController.loadNextVideo) state.abortController.loadNextVideo.abort(); resetPlayerUI(); const media = { url: `/v1/stream?source=${state.currentSource}&path=${encodeURIComponent(path)}`, transcode_url: `/v1/transcode?source=${state.currentSource}&path=${encodeURIComponent(path)}`, download_url: `/v1/download?source=${state.currentSource}&path=${encodeURIComponent(path)}`, source: state.currentSource, raw_path: path, type: 'video' }; state.videoStack.splice(state.currentIndex + 1, 0, media); state.currentIndex++; state.playMode = 'random'; syncMediaState(); switchTab('play'); renderPlayer(media); } }
+        function isImagePath(path) { return /\.(jpg|jpeg|png|gif|webp|bmp)(\?|$)/i.test(String(path || '')); }
+        function isPlayableVideoItem(item) { if (playbackPolicy.isPlayableVideoItem) return playbackPolicy.isPlayableVideoItem(item); return item && !item.is_dir && /\.(mp4|mkv|mov|avi|flv|webm|m3u8|ts|wmv|m2ts)(\?|$)/i.test(String(item.name || item.path || '')); }
+        function findCurrentFileItem(path) { return (state.currentFileList || []).find(f => normalizePath(f.path || '') === normalizePath(path || '')) || null; }
+        function buildMediaFromFileItem(item, path) { const rawPath = path || item?.path || ''; const encodedPath = encodeURIComponent(rawPath); const type = item?.type || (isImagePath(rawPath) ? 'image' : 'video'); const media = { url: `/v1/stream?source=${state.currentSource}&path=${encodedPath}`, download_url: `/v1/download?source=${state.currentSource}&path=${encodedPath}`, source: state.currentSource, raw_path: rawPath, type, name: item?.name || rawPath.split('/').pop() || '', img_url: item?.thumb || '' }; if (type !== 'image') { media.transcode_url = `/v1/transcode?source=${state.currentSource}&path=${encodedPath}`; media.hls_url = `/v1/hls/playlist?source=${state.currentSource}&path=${encodedPath}`; } return media; }
+        function onFileClick(path, isDir) {
+            if(isDir) {
+                state.currentPath = path;
+                browseFile(state.currentSource, path);
+                return;
+            }
+            const item = findCurrentFileItem(path);
+            const media = buildMediaFromFileItem(item, path);
+            if (media.type !== 'image' && !isPlayableVideoItem(item || media)) return showToast("不支持的媒体类型");
+            if (state.abortController.browseFile) state.abortController.browseFile.abort();
+            if (state.abortController.loadNextVideo) state.abortController.loadNextVideo.abort();
+            captureRandomPlaybackSnapshot();
+            resetPlayerUI();
+            state.playMode = 'file';
+            state.videoStack = [media];
+            state.currentIndex = 0;
+            syncMediaState();
+            switchTab('play');
+            renderPlayer(media);
+        }
         function goUpDir() { const cur = normalizePath(state.currentPath || '/'); if(cur === '/') { updateGoUpButtonState('/'); return; } const parts = cur.split('/').filter(Boolean); parts.pop(); const parent = parts.length ? '/' + parts.join('/') : '/'; state.currentPath = parent; updateGoUpButtonState(parent); browseFile(state.currentSource, parent); }
-        function playFolder() { if(!state.currentFileList) return; const videos = state.currentFileList.filter(f => !f.is_dir).map(f => ({ url: `/v1/stream?source=${state.currentSource}&path=${encodeURIComponent(f.path)}`, transcode_url: `/v1/transcode?source=${state.currentSource}&path=${encodeURIComponent(f.path)}`, download_url: `/v1/download?source=${state.currentSource}&path=${encodeURIComponent(f.path)}`, source: state.currentSource, raw_path: f.path, type: 'video', name: f.name })); if(videos.length === 0) return showToast("无视频"); resetPlayerUI(); state.playMode = 'folder'; state.videoStack = videos; state.currentIndex = 0; switchTab('play'); renderPlayer(videos[0]); showToast(`播放 ${videos.length} 个视频`); }
+        function playFolder() {
+            if(!state.currentFileList) return;
+            const videos = state.currentFileList.filter(f => isPlayableVideoItem(f)).map(f => buildMediaFromFileItem({...f, type: 'video'}, f.path));
+            if(videos.length === 0) return showToast("无视频");
+            captureRandomPlaybackSnapshot();
+            resetPlayerUI();
+            state.playMode = 'folder';
+            state.videoStack = videos;
+            state.currentIndex = 0;
+            syncMediaState();
+            switchTab('play');
+            renderPlayer(videos[0]);
+            showToast(`播放 ${videos.length} 个视频`);
+        }
         let _toastTimer = null;
         function showToast(msg, type="info") { const t = document.getElementById('toast'); t.textContent = msg; t.style.opacity = 1; if(_toastTimer) clearTimeout(_toastTimer); _toastTimer = setTimeout(() => { t.style.opacity = 0; _toastTimer = null; }, 2000); }
     </script>

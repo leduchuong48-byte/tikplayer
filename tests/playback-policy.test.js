@@ -49,6 +49,21 @@ test('direct startup failure falls back to transcode and records cache intent', 
   });
 });
 
+test('shared backend resolver failure stops startup route switching', () => {
+  const result = policy.shouldFallbackAfterStartupFailure({
+    activeRoute: 'direct',
+    playbackStarted: false,
+    hasTranscodeUrl: true,
+    failureType: 'link_generation_failed',
+  });
+
+  assert.deepEqual(result, {
+    action: 'terminal',
+    markDirectFailure: true,
+    reason: 'link_generation_failed',
+  });
+});
+
 test('manual transcode startup failure falls back to direct', () => {
   const result = policy.shouldFallbackAfterStartupFailure({
     activeRoute: 'transcode',

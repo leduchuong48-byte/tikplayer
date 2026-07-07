@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>Tikplayer Light iOS Icon</title>
+  <desc>Light iOS-style app icon for Tikplayer, a local vertical-swipe video player and video file manager.</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="160" y1="80" x2="880" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.48" stop-color="#F7FAFF"/>
+      <stop offset="1" stop-color="#EEF4FF"/>
+    </linearGradient>
+
+    <radialGradient id="bgGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse"
+      gradientTransform="translate(518 455) rotate(90) scale(470 520)">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="0.55" stop-color="#F4F8FF" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#EAF1FF" stop-opacity="0.72"/>
+    </radialGradient>
+
+    <linearGradient id="rearCard" x1="344" y1="206" x2="674" y2="474" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#DDF1FF"/>
+      <stop offset="0.55" stop-color="#EEF0FF"/>
+      <stop offset="1" stop-color="#F9E9FF"/>
+    </linearGradient>
+
+    <linearGradient id="bottomCard" x1="345" y1="526" x2="695" y2="806" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#D9E8FF"/>
+      <stop offset="0.55" stop-color="#F0D7FF"/>
+      <stop offset="1" stop-color="#FFE8C8"/>
+    </linearGradient>
+
+    <linearGradient id="frontCard" x1="316" y1="322" x2="735" y2="736" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E6F6FF"/>
+      <stop offset="0.42" stop-color="#EEF0FF"/>
+      <stop offset="0.74" stop-color="#F5DFFF"/>
+      <stop offset="1" stop-color="#FFE9D5"/>
+    </linearGradient>
+
+    <linearGradient id="cardStroke" x1="326" y1="310" x2="722" y2="720" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.55" stop-color="#DCE8FF"/>
+      <stop offset="1" stop-color="#FFF2E7"/>
+    </linearGradient>
+
+    <linearGradient id="blueAccent" x1="160" y1="160" x2="260" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4FA8FF"/>
+      <stop offset="1" stop-color="#7468FF"/>
+    </linearGradient>
+
+    <linearGradient id="warmAccent" x1="760" y1="420" x2="860" y2="820" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#C78BFF"/>
+      <stop offset="0.44" stop-color="#FF83AF"/>
+      <stop offset="1" stop-color="#FFB06E"/>
+    </linearGradient>
+
+    <linearGradient id="playGrad" x1="462" y1="404" x2="626" y2="590" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#F6F8FF"/>
+    </linearGradient>
+
+    <filter id="outerShadow" x="42" y="32" width="940" height="960" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="28" stdDeviation="34" flood-color="#B7C8E8" flood-opacity="0.42"/>
+      <feDropShadow dx="0" dy="-8" stdDeviation="18" flood-color="#FFFFFF" flood-opacity="0.92"/>
+    </filter>
+
+    <filter id="softCardShadow" x="250" y="130" width="540" height="760" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="22" stdDeviation="22" flood-color="#9EB2DA" flood-opacity="0.30"/>
+      <feDropShadow dx="-10" dy="-10" stdDeviation="18" flood-color="#FFFFFF" flood-opacity="0.85"/>
+    </filter>
+
+    <filter id="playShadow" x="438" y="386" width="210" height="216" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#9CAADF" flood-opacity="0.28"/>
+      <feDropShadow dx="0" dy="-3" stdDeviation="5" flood-color="#FFFFFF" flood-opacity="0.9"/>
+    </filter>
+
+    <filter id="accentGlow" x="-40" y="-40" width="1100" height="1100" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feColorMatrix in="blur" type="matrix" values="
+        1 0 0 0 0
+        0 1 0 0 0
+        0 0 1 0 0
+        0 0 0 0.72 0"/>
+      <feBlend mode="normal" in2="SourceGraphic"/>
+    </filter>
+
+    <filter id="innerLine" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#9FB0D1" flood-opacity="0.22"/>
+      <feDropShadow dx="0" dy="-2" stdDeviation="2" flood-color="#FFFFFF" flood-opacity="0.9"/>
+    </filter>
+
+    <clipPath id="iconClip">
+      <rect x="70" y="58" width="884" height="884" rx="206"/>
+    </clipPath>
+  </defs>
+
+  <!-- iOS icon base -->
+  <g filter="url(#outerShadow)">
+    <rect x="70" y="58" width="884" height="884" rx="206" fill="url(#bg)"/>
+    <rect x="70" y="58" width="884" height="884" rx="206" fill="url(#bgGlow)"/>
+    <rect x="72" y="60" width="880" height="880" rx="204" stroke="#FFFFFF" stroke-width="4" opacity="0.95"/>
+    <rect x="90" y="80" width="844" height="844" rx="188" stroke="#DCE7F8" stroke-width="2" opacity="0.52"/>
+  </g>
+
+  <g clip-path="url(#iconClip)">
+    <!-- subtle background glow accents -->
+    <circle cx="330" cy="252" r="170" fill="#BFE6FF" opacity="0.22"/>
+    <circle cx="705" cy="725" r="220" fill="#FFD9BE" opacity="0.22"/>
+    <circle cx="625" cy="455" r="210" fill="#E7D8FF" opacity="0.22"/>
+
+    <!-- left management rail -->
+    <g filter="url(#innerLine)" opacity="0.95">
+      <rect x="234" y="420" width="20" height="404" rx="10" fill="#EEF3FC" stroke="#FFFFFF" stroke-width="2"/>
+      <rect x="131" y="444" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="131" y="480" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="131" y="566" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="131" y="602" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="121" y="512" width="43" height="22" rx="11" fill="url(#blueAccent)"/>
+    </g>
+
+    <!-- right management rail -->
+    <g filter="url(#innerLine)" opacity="0.95">
+      <rect x="785" y="230" width="20" height="278" rx="10" fill="#EEF3FC" stroke="#FFFFFF" stroke-width="2"/>
+      <rect x="787" y="418" width="16" height="84" rx="8" fill="url(#warmAccent)" opacity="0.68"/>
+      <rect x="870" y="444" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="870" y="480" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="870" y="566" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="870" y="602" width="30" height="6" rx="3" fill="#C7D2E6"/>
+      <rect x="850" y="512" width="43" height="22" rx="11" fill="url(#warmAccent)"/>
+    </g>
+
+    <!-- vertical swipe cues -->
+    <g filter="url(#accentGlow)">
+      <!-- up arrow -->
+      <path d="M225 222L247 200L269 222" stroke="url(#blueAccent)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M247 204V270" stroke="url(#blueAccent)" stroke-width="12" stroke-linecap="round"/>
+      <circle cx="247" cy="318" r="8" fill="url(#blueAccent)"/>
+      <circle cx="247" cy="358" r="7" fill="url(#blueAccent)" opacity="0.82"/>
+      <circle cx="247" cy="398" r="6" fill="url(#blueAccent)" opacity="0.68"/>
+
+      <!-- down arrow -->
+      <path d="M755 752L777 774L799 752" stroke="url(#warmAccent)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M777 705V770" stroke="url(#warmAccent)" stroke-width="12" stroke-linecap="round"/>
+      <circle cx="777" cy="532" r="7" fill="url(#warmAccent)" opacity="0.72"/>
+      <circle cx="777" cy="572" r="7" fill="url(#warmAccent)" opacity="0.78"/>
+      <circle cx="777" cy="612" r="7" fill="url(#warmAccent)" opacity="0.82"/>
+      <circle cx="777" cy="652" r="7" fill="url(#warmAccent)" opacity="0.90"/>
+    </g>
+
+    <!-- stacked local video cards -->
+    <g filter="url(#softCardShadow)">
+      <rect x="322" y="202" width="380" height="430" rx="62" fill="url(#rearCard)" stroke="#FFFFFF" stroke-width="3"/>
+      <rect x="322" y="202" width="380" height="430" rx="62" fill="white" opacity="0.18"/>
+
+      <rect x="322" y="474" width="380" height="380" rx="60" fill="url(#bottomCard)" stroke="#FFFFFF" stroke-width="3"/>
+      <rect x="322" y="474" width="380" height="380" rx="60" fill="white" opacity="0.10"/>
+
+      <g transform="rotate(3 512 520)">
+        <rect x="304" y="302" width="430" height="430" rx="72" fill="url(#frontCard)" stroke="url(#cardStroke)" stroke-width="4"/>
+        <rect x="315" y="314" width="408" height="408" rx="62" stroke="#FFFFFF" stroke-width="2" opacity="0.58"/>
+      </g>
+    </g>
+
+    <!-- play symbol -->
+    <g filter="url(#playShadow)">
+      <path d="M468 416C468 395 491 382 510 393L623 460C642 471 642 499 623 510L510 577C491 588 468 575 468 554V416Z"
+            fill="url(#playGrad)" stroke="#FFFFFF" stroke-width="5"/>
+    </g>
+
+    <!-- very subtle grid/library dots near central cards, hinting file management -->
+    <g opacity="0.22">
+      <rect x="368" y="290" width="12" height="12" rx="4" fill="#8AA9E8"/>
+      <rect x="392" y="290" width="12" height="12" rx="4" fill="#8AA9E8"/>
+      <rect x="416" y="290" width="12" height="12" rx="4" fill="#8AA9E8"/>
+      <rect x="368" y="314" width="12" height="12" rx="4" fill="#8AA9E8"/>
+      <rect x="392" y="314" width="12" height="12" rx="4" fill="#8AA9E8"/>
+      <rect x="416" y="314" width="12" height="12" rx="4" fill="#8AA9E8"/>
+    </g>
+
+    <!-- top highlight sheen -->
+    <path d="M170 112C300 72 724 70 858 116C890 127 908 158 902 191C877 174 828 154 744 142C594 120 412 121 276 141C208 151 162 169 128 191C123 155 138 122 170 112Z"
+          fill="#FFFFFF" opacity="0.38"/>
+  </g>
+</svg>

@@ -1,17 +1,17 @@
-const SW_VERSION = 'tikplayer-shell-v2';
+const SW_VERSION = 'tikplayer-shell-v2.6-light-icon';
 const SHELL_CACHE = `${SW_VERSION}-shell`;
 const RUNTIME_CACHE = `${SW_VERSION}-runtime`;
 const PRECACHE_URLS = [
   '/',
-  '/manifest.json',
+  '/manifest.json?v=2.6-light-icon',
   '/offline.html',
   '/static/hls.min.js',
   '/static/artplayer.js',
   '/static/playback-policy.js',
-  '/static/icons/icon-192.png',
-  '/static/icons/icon-512.png',
-  '/static/icons/icon-512-maskable.png',
-  '/static/icons/apple-touch-icon.png'
+  '/static/icons/icon-192.png?v=2.6-light-icon',
+  '/static/icons/icon-512.png?v=2.6-light-icon',
+  '/static/icons/icon-512-maskable.png?v=2.6-light-icon',
+  '/static/icons/apple-touch-icon.png?v=2.6-light-icon'
 ];
 
 self.addEventListener('install', event => {

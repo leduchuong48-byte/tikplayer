@@ -4,11 +4,11 @@ services:
   tikplayer:
     build:
       context: .
-    image: tikplayer:2.4
+    image: tikplayer:2.6
     container_name: tikplayer
     restart: unless-stopped
     ports:
-      - "1015:8000"
+      - "8080:8000"
     env_file:
       - .env
     devices:
