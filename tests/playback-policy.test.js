@@ -2,90 +2,20 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const policy = require('../static/playback-policy.js');
 
-test('manual transcoding enabled chooses transcode first', () => {
-  const result = policy.chooseInitialPlaybackRoute({
-    manualTranscodeEnabled: true,
-    forceDirect: false,
-    hasDirectFailCache: false,
-    hasTranscodeUrl: true,
-  });
-
-  assert.equal(result.route, 'transcode');
+const routes = input => policy.buildPlaybackRoutePlan({hasTranscodeUrl:true, ...input});
+test('manual transcoding is first',()=>assert.equal(routes({manualTranscodeEnabled:true})[0],'transcode'));
+test('automatic compatible video selects direct',()=>assert.equal(routes({})[0],'direct'));
+test('cached failure excludes direct',()=>assert.deepEqual(routes({hasDirectFailCache:true}),['transcode']));
+test('direct startup failure advances without a loop',()=>{
+  assert.equal(policy.nextUnattemptedPlaybackRoute(routes({}),new Set(['direct'])),'transcode');
 });
-
-test('automatic mode without fail cache chooses direct first', () => {
-  const result = policy.chooseInitialPlaybackRoute({
-    manualTranscodeEnabled: false,
-    forceDirect: false,
-    hasDirectFailCache: false,
-    hasTranscodeUrl: true,
-  });
-
-  assert.equal(result.route, 'direct');
+test('shared resolver failure stops switching',()=>assert.equal(policy.isTerminalPlaybackError('link_generation_failed'),true));
+test('manual transcode startup failure can use compatible direct',()=>{
+  assert.equal(policy.nextUnattemptedPlaybackRoute(routes({manualTranscodeEnabled:true}),new Set(['transcode'])),'direct');
 });
-
-test('automatic mode with fail cache chooses transcode first', () => {
-  const result = policy.chooseInitialPlaybackRoute({
-    manualTranscodeEnabled: false,
-    forceDirect: false,
-    hasDirectFailCache: true,
-    hasTranscodeUrl: true,
-  });
-
-  assert.equal(result.route, 'transcode');
-});
-
-test('direct startup failure falls back to transcode and records cache intent', () => {
-  const result = policy.shouldFallbackAfterStartupFailure({
-    activeRoute: 'direct',
-    playbackStarted: false,
-    hasTranscodeUrl: true,
-  });
-
-  assert.deepEqual(result, {
-    action: 'fallback',
-    nextRoute: 'transcode',
-    markDirectFailure: true,
-  });
-});
-
-test('shared backend resolver failure stops startup route switching', () => {
-  const result = policy.shouldFallbackAfterStartupFailure({
-    activeRoute: 'direct',
-    playbackStarted: false,
-    hasTranscodeUrl: true,
-    failureType: 'link_generation_failed',
-  });
-
-  assert.deepEqual(result, {
-    action: 'terminal',
-    markDirectFailure: true,
-    reason: 'link_generation_failed',
-  });
-});
-
-test('manual transcode startup failure falls back to direct', () => {
-  const result = policy.shouldFallbackAfterStartupFailure({
-    activeRoute: 'transcode',
-    playbackStarted: false,
-    hasTranscodeUrl: true,
-  });
-
-  assert.deepEqual(result, {
-    action: 'fallback',
-    nextRoute: 'direct',
-    markDirectFailure: false,
-  });
-});
-
-test('post-playing failures do not trigger route switching', () => {
-  const result = policy.shouldFallbackAfterStartupFailure({
-    activeRoute: 'direct',
-    playbackStarted: true,
-    hasTranscodeUrl: true,
-  });
-
-  assert.deepEqual(result, { action: 'ignore' });
+test('post-start network errors must not be cached as incompatible',async()=>{
+  const {canCache}=await import('../feedback-source/frontend/schedule.mjs');
+  assert.equal(canCache('video_error_2'),false);
 });
 
 test('direct fail cache key is stable across platforms', () => {

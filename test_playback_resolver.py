@@ -19,7 +19,7 @@ class PlaybackResolverTests(unittest.IsolatedAsyncioTestCase):
             "Disk": {
                 "url": "https://alist.example.com",
                 "token": "token-1",
-                "conf": {"username": "example-user", "password": "example-password"},
+                "conf": {"username": "demo", "password": "secret"},
             }
         }
         main.shared_http_client = object()
@@ -48,18 +48,18 @@ class PlaybackResolverTests(unittest.IsolatedAsyncioTestCase):
             "get_file_details_with_error",
             AsyncMock(return_value=(None, err)),
         ):
-            result = await main.resolve_media_playback("Disk", "/media/videos/episode-001.mp4")
+            result = await main.resolve_media_playback("Disk", "/disk/散片/189.mp4")
 
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.mode, "alist_proxy")
-        self.assertIn("/d/media/videos/episode-001.mp4", result.url)
+        self.assertIn("/d/disk/%E6%95%A3%E7%89%87/189.mp4", result.url)
         self.assertEqual(result.error_type, "link_generation_failed")
 
         health = main._stream_health_snapshot(600)
         self.assertEqual(health["window_fail_reasons"], {})
         self.assertEqual(health["resolve_success"], 1)
 
-    async def test_object_not_found_is_structured_and_evicts_pool(self):
+    async def test_object_not_found_is_structured_and_retains_directory(self):
         main.video_pool = [{"source": "Disk", "path": "/disk/missing.mp4"}]
 
         with patch.object(
@@ -71,12 +71,12 @@ class PlaybackResolverTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, "not_found")
         self.assertEqual(result.error_type, "not_found")
-        self.assertEqual(main.video_pool, [])
+        self.assertEqual(main.video_pool, [{"source": "Disk", "path": "/disk/missing.mp4"}])
 
     async def test_token_error_refreshes_before_resolving_raw_url(self):
         calls = [
             (None, "token is invalidated"),
-            ({"raw_url": "https://files.example.com/video.mp4"}, None),
+            ({"raw_url": "https://example.com/video.mp4"}, None),
         ]
 
         async def get_details(*_args):
@@ -89,16 +89,16 @@ class PlaybackResolverTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.mode, "raw_url")
-        self.assertEqual(result.url, "https://files.example.com/video.mp4")
+        self.assertEqual(result.url, "https://example.com/video.mp4")
         self.assertEqual(main.alist_instances["Disk"]["token"], "token-2")
         refresh.assert_awaited_once()
 
     def test_random_candidates_exclude_source_after_consecutive_failures(self):
         main.video_pool = [
             {"source": "Disk", "path": "/disk/bad.mp4"},
-            {"source": "Backup", "path": "/backup/ok.mp4"},
+            {"source": "N97", "path": "/n97/ok.mp4"},
         ]
-        main.alist_instances["Backup"] = {
+        main.alist_instances["N97"] = {
             "url": "https://alist.example.com",
             "token": "token-1",
             "conf": {},
@@ -114,7 +114,7 @@ class PlaybackResolverTests(unittest.IsolatedAsyncioTestCase):
 
         candidates = main._random_video_candidates()
 
-        self.assertEqual(candidates, [{"source": "Backup", "path": "/backup/ok.mp4"}])
+        self.assertEqual(candidates, [{"source": "N97", "path": "/n97/ok.mp4"}])
 
 
 if __name__ == "__main__":

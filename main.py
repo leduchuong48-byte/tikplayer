@@ -1,4 +1,15 @@
 import os
+import contextvars
+import copy
+from catalog import CatalogStore
+from scanner import ScanResult, scan_tree, is_temporary
+from admin_auth import management_request
+from storage_probe import range_fingerprint
+from operation_store import OperationStore, OperationConflict
+from operation_policy import PolicyError, normalize_request, prepare_operation, source_capabilities, safe_path
+from config_store import JsonConfigStore, ConfigConflict
+import openlist_move
+from guarded_move import TrustedMoveMappings, MoveUnavailable, dispatch_move, verify_move, verify_live_mapping
 import json
 import random
 import re
@@ -8,17 +19,21 @@ import hashlib
 import shutil
 import httpx
 import asyncio
+import threading
+import anyio
 import urllib.parse
 import subprocess
 import uuid
 import xml.etree.ElementTree as ET
+from playback_session import PlaybackStore, choose_route
 from dataclasses import dataclass
-from collections import deque
+from collections import deque, OrderedDict
 from typing import List, Dict, Optional, Any
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import RedirectResponse, HTMLResponse, StreamingResponse, FileResponse, Response
+from fastapi.responses import RedirectResponse, HTMLResponse, StreamingResponse, FileResponse, Response, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -35,9 +50,15 @@ class SourceModel(BaseModel):
     root_path: str = "/"
     selected_paths: List[str] = []
     random_enabled: bool = True
+    playback_canary_path: Optional[str] = None
+    existing_name: Optional[str] = None
+    use_saved_credentials: bool = False
+    revision: Optional[str] = None
 
 
 class SourceAuthModel(BaseModel):
+    name: str = ""
+    use_saved_credentials: bool = False
     url: str
     driver: str = "openlist"
     username: str = ""
@@ -62,7 +83,7 @@ class FolderConfigModel(BaseModel):
     name: str
     path: str
     type: str = "direct"
-    icon: str = "📁"
+    icon: str = "folder"
     source: str = ""
     enabled: bool = True
     sort_order: int = 100
@@ -75,12 +96,31 @@ class FolderTargetDeleteModel(BaseModel):
     path: str
 
 class PlaybackDebugEventModel(BaseModel):
+    selection: str = ""
+    elapsed_ms: int = 0
     attempt_id: int
     phase: str
     mode: str = ""
     source: str = ""
     raw_path: str = ""
     detail: str = ""
+
+
+class PlaybackSessionCreateModel(BaseModel):
+    source: str
+    path: str
+    mode: str = "feed"  # feed always begins at zero; library may resume watched media
+
+
+class PlaybackCommandModel(BaseModel):
+    command: str
+    value: Optional[str] = None
+
+
+class PlaybackProgressModel(BaseModel):
+    position_seconds: float
+    duration_seconds: float = 0
+    completed: bool = False
 
 
 @dataclass
@@ -96,6 +136,14 @@ class PlaybackResolveResult:
     auth: Optional[Any] = None
 
 
+class HlsCapacityError(RuntimeError):
+    pass
+
+
+class HlsStorageError(RuntimeError):
+    pass
+
+
 # --- 全局变量 ---
 DATA_DIR = "data"
 CONFIG_FILE = os.path.join(DATA_DIR, "sources.json")
@@ -105,16 +153,46 @@ TOKEN_KEY_FILE = os.path.join(DATA_DIR, "token.key")
 alist_instances: Dict[str, dict] = {}
 video_pool: List[Dict[str, str]] = []
 scan_lock = asyncio.Lock()
-transcode_semaphore = asyncio.Semaphore(3)  # 最多3个并发转码
+MAX_ENCODERS = max(1, int(os.getenv("TIKPLAYER_MAX_ENCODERS", "3")))
+mp4_active = 0
 token_cache: Dict[str, Dict[str, object]] = {}
 persisted_tokens: Dict[str, Dict[str, object]] = {}
 token_cipher: Optional[Fernet] = None
 shared_http_client: Optional[httpx.AsyncClient] = None
 stale_prune_task: Optional[asyncio.Task] = None
+hls_prune_task: Optional[asyncio.Task] = None
 reload_state_lock = asyncio.Lock()
 reload_worker_task: Optional[asyncio.Task] = None
-hls_session_lock = asyncio.Lock()
+initial_reload_complete_event = asyncio.Event()
+hls_capacity_lock = asyncio.Lock()
+hls_capacity_condition = asyncio.Condition(hls_capacity_lock)
+hls_capacity_waiting = 0
+hls_session_locks: Dict[str, asyncio.Lock] = {}
 hls_sessions: Dict[str, Dict[str, Any]] = {}
+hls_counters: Dict[str, int] = {
+    "started": 0,
+    "failed": 0,
+    "queued_total": 0,
+    "capacity_rejected": 0,
+    "pruned": 0,
+    "output_validation_failed": 0,
+    "unconsumed_pruned": 0,
+    "disk_pruned": 0,
+    "compat_started": 0,
+}
+media_profile_cache: OrderedDict[str, Dict[str, object]] = OrderedDict()
+media_profile_probe_semaphore = asyncio.Semaphore(2)
+media_profile_counters: Dict[str, int] = {
+    "probed": 0,
+    "cache_hits": 0,
+    "failed": 0,
+    "no_video": 0,
+    "hls_required": 0,
+}
+playback_debug_counters: Dict[str, object] = {
+    "route_starts": {},
+    "no_frame_fallbacks": 0,
+}
 reload_state: Dict[str, object] = {
     "is_refreshing": False,
     "queue_size": 0,
@@ -163,18 +241,49 @@ MEDIA_EXTENSIONS = {
     '.mp4', '.mkv', '.mov', '.avi', '.flv', '.webm', '.m3u8', '.ts', '.wmv',
     '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'
 }
-NATIVE_FORMATS = ('.mp4', '.webm', '.mov')
 APP_NAME = "Tikplayer"
-APP_VERSION = "2.6"
+APP_VERSION = "3.0"
+BUILD_ID = os.getenv("TIKPLAYER_BUILD_ID", "frontend-upgrade-20261026.1")
 
 load_dotenv()
 
 HLS_ROOT_DIR = os.getenv("TIKPLAYER_HLS_DIR", "/tmp/tikplayer-hls")
-HLS_SESSION_TTL_SECONDS = max(300, int(os.getenv("TIKPLAYER_HLS_TTL_SECONDS", "21600")))
 HLS_READY_TIMEOUT_SECONDS = max(5, int(os.getenv("TIKPLAYER_HLS_READY_TIMEOUT_SECONDS", "20")))
+HLS_MAX_ACTIVE_SESSIONS = max(1, int(os.getenv("TIKPLAYER_HLS_MAX_ACTIVE_SESSIONS", "2")))
+HLS_CAPACITY_WAIT_TIMEOUT_SECONDS = max(1, int(os.getenv("TIKPLAYER_HLS_CAPACITY_WAIT_TIMEOUT_SECONDS", "15")))
+HLS_ACTIVE_IDLE_TTL_SECONDS = max(10, int(os.getenv("TIKPLAYER_HLS_ACTIVE_IDLE_TTL_SECONDS", "30")))
+HLS_UNCONSUMED_TTL_SECONDS = max(5, int(os.getenv("TIKPLAYER_HLS_UNCONSUMED_TTL_SECONDS", "10")))
+HLS_COMPLETED_TTL_SECONDS = max(60, int(os.getenv("TIKPLAYER_HLS_COMPLETED_TTL_SECONDS", "300")))
+HLS_PRUNE_INTERVAL_SECONDS = max(5, int(os.getenv("TIKPLAYER_HLS_PRUNE_INTERVAL_SECONDS", "10")))
+HLS_MAX_DISK_BYTES = max(1024 * 1024 * 1024, int(os.getenv("TIKPLAYER_HLS_MAX_DISK_BYTES", str(10 * 1024 * 1024 * 1024))))
+MEDIA_PROFILE_PROBE_TIMEOUT_SECONDS = max(5, int(os.getenv("TIKPLAYER_MEDIA_PROFILE_PROBE_TIMEOUT_SECONDS", "25")))
+MEDIA_PROFILE_CACHE_MAX = max(32, int(os.getenv("TIKPLAYER_MEDIA_PROFILE_CACHE_MAX", "512")))
 TOKEN_TTL_FALLBACK_SECONDS = max(300, int(os.getenv("ALIST_TOKEN_TTL_SECONDS", "21600")))
 TOKEN_REFRESH_BUFFER_SECONDS = max(60, int(os.getenv("ALIST_TOKEN_REFRESH_BUFFER_SECONDS", "600")))
 TOKEN_REFRESH_RETRY_SECONDS = max(30, int(os.getenv("ALIST_TOKEN_REFRESH_RETRY_SECONDS", "120")))
+PLAYBACK_STORE = PlaybackStore(os.getenv("TIKPLAYER_PLAYBACK_DB", os.path.join(DATA_DIR, "playback.sqlite3")))
+CATALOG_STORE = CatalogStore(os.getenv("TIKPLAYER_CATALOG_DB", os.path.join(DATA_DIR, "catalog.sqlite3")))
+OPERATION_STORE = OperationStore(os.getenv("TIKPLAYER_OPERATIONS_DB", os.path.join(DATA_DIR, "operations.sqlite3")))
+operation_recovery_task = None
+operation_tasks = {}
+operation_semaphore = asyncio.Semaphore(2)
+PROBE_CONTEXT = contextvars.ContextVar("playback_probe", default=False)
+source_health: Dict[str, dict] = {}
+catalog_refresh_task: Optional[asyncio.Task] = None
+probe_results: Dict[str, dict] = {}
+CATALOG_READ_ENABLED = os.getenv('TIKPLAYER_CATALOG_READ_ENABLED', '1') == '1'
+
+
+def _save_directory_checkpoint(pool):
+    filename = os.path.join(DATA_DIR, 'directory_checkpoint.json')
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(filename + '.tmp', 'w', encoding='utf-8') as stream:
+        json.dump(pool, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(filename + '.tmp', 0o600)
+    os.replace(filename + '.tmp', filename)
+
 
 
 def _build_source_env_prefix(source_name: str, index: int) -> str:
@@ -725,18 +834,47 @@ class AlistHelper:
     async def list_files_with_error(client: httpx.AsyncClient, base_url: str, token: str, path: str, refresh: bool = False) -> tuple[List[dict], Optional[str]]:
         base_url = base_url.rstrip('/').replace('/dav', '')
         url = f"{base_url}/api/fs/list"
-        payload = {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": bool(refresh)}
         try:
-            resp = await client.post(url, headers=AlistHelper.get_headers(token), json=payload, timeout=30.0)
-            if resp.status_code == 200:
+            files, page, seen_names, expected_total = [], 1, set(), None
+            while page <= 1000:
+                payload = {"path": path, "password": "", "page": page, "per_page": 1000, "refresh": bool(refresh and page == 1)}
+                resp = await client.post(url, headers=AlistHelper.get_headers(token), json=payload, timeout=30.0)
+                if resp.status_code != 200:
+                    return [], f"HTTP {resp.status_code}"
                 data = resp.json()
-                if data.get('code') == 200:
-                    return data['data']['content'] or [], None
-                return [], data.get('message') or 'fs/list failed'
-            return [], f"HTTP {resp.status_code}"
+                if data.get('code') != 200:
+                    return [], f"fs/list code={data.get('code', 'invalid')}"
+                body = data.get('data')
+                if not isinstance(body, dict) or 'content' not in body:
+                    return [], 'invalid_listing'
+                content = body['content']
+                if content is None and body.get('total') == 0:
+                    content = []
+                if not isinstance(content, list) or any(not isinstance(item, dict) or not isinstance(item.get('name'), str) or not isinstance(item.get('is_dir'), bool) for item in content):
+                    return [], 'invalid_listing'
+                page_names = [item['name'] for item in content]
+                if len(set(page_names)) != len(page_names) or seen_names.intersection(page_names):
+                    return [], 'repeated_page'
+                seen_names.update(page_names)
+                total = body.get('total')
+                if total is not None and (not isinstance(total, int) or total < 0):
+                    return [], 'invalid_total'
+                if expected_total is not None and total != expected_total:
+                    return [], 'listing_changed'
+                expected_total = total
+                files.extend(content)
+                if total is not None and len(files) >= total:
+                    if len(files) != total:
+                        return [], 'inconsistent_total'
+                    return files, None
+                if total is None and len(content) < 1000:
+                    return files, None
+                if not content:
+                    return [], 'incomplete_pagination'
+                page += 1
+            return [], 'pagination_limit'
         except Exception as e:
-            print(f"Error: {e}")
-            return [], str(e)
+            return [], type(e).__name__
 
     @staticmethod
     async def list_files(client: httpx.AsyncClient, base_url: str, token: str, path: str) -> List[dict]:
@@ -866,15 +1004,14 @@ class WebDavHelper:
     @staticmethod
     def parse_multistatus(xml_text: str, request_url: str) -> List[dict]:
         root = ET.fromstring(xml_text)
+        if root.tag != f"{WebDavHelper.DAV_NS}multistatus" or not root.findall(f"{WebDavHelper.DAV_NS}response"):
+            raise ValueError('invalid_multistatus')
         request_path = urllib.parse.unquote(urllib.parse.urlparse(request_url).path).rstrip("/") or "/"
         items: List[dict] = []
         for response in root.findall(f".//{WebDavHelper.DAV_NS}response"):
             href_el = response.find(f"{WebDavHelper.DAV_NS}href")
             href_text = href_el.text if href_el is not None else ""
             href_path = urllib.parse.unquote(urllib.parse.urlparse(href_text or "").path).rstrip("/") or "/"
-            if href_path == request_path:
-                continue
-
             prop = None
             for propstat in response.findall(f"{WebDavHelper.DAV_NS}propstat"):
                 status_text = propstat.findtext(f"{WebDavHelper.DAV_NS}status") or ""
@@ -882,8 +1019,8 @@ class WebDavHelper:
                     prop = propstat.find(f"{WebDavHelper.DAV_NS}prop")
                     break
             if prop is None:
-                prop = response.find(f".//{WebDavHelper.DAV_NS}prop")
-            if prop is None:
+                raise ValueError('incomplete_multistatus')
+            if href_path == request_path:
                 continue
 
             display_name = prop.findtext(f"{WebDavHelper.DAV_NS}displayname") or ""
@@ -939,7 +1076,7 @@ class WebDavHelper:
                 return [], "object not found", auth_mode
             return [], f"HTTP {resp.status_code}", auth_mode
         except Exception as e:
-            return [], str(e), ""
+            return [], type(e).__name__, ""
 
     @staticmethod
     async def test_auth(client: httpx.AsyncClient, base_url: str, username: str, password: str, path: str = "/") -> tuple[bool, Optional[str], str]:
@@ -959,6 +1096,14 @@ class WebDavHelper:
         url = WebDavHelper.build_url(base_url, path)
         try:
             resp, auth_mode = await WebDavHelper.request(client, "HEAD", url, username, password, timeout=15.0)
+            if resp.status_code in {405, 501}:
+                await resp.aclose()
+                headers = {"User-Agent": WebDavHelper.USER_AGENT, "Range": "bytes=0-0"}
+                async with client.stream('GET', url, auth=WebDavHelper.get_auth(username, password, auth_mode),
+                                         headers=headers, follow_redirects=True, timeout=15.0) as fallback:
+                    if fallback.status_code == 206 and re.fullmatch(r'bytes 0-0/\d+', fallback.headers.get('content-range', '')):
+                        return url, None, auth_mode
+                    return None, f"Range fallback HTTP {fallback.status_code}", auth_mode
             if resp.status_code in {200, 204, 206}:
                 return url, None, auth_mode
             if resp.status_code == 404:
@@ -968,6 +1113,38 @@ class WebDavHelper:
             return None, f"HTTP {resp.status_code}", auth_mode
         except Exception as e:
             return None, str(e), ""
+
+    @staticmethod
+    async def delete_file(
+        client: httpx.AsyncClient,
+        base_url: str,
+        username: str,
+        password: str,
+        path: str,
+    ) -> tuple[bool, str]:
+        """Delete one WebDAV resource and return a user-facing error on failure."""
+        url = WebDavHelper.build_url(base_url, path)
+        try:
+            resp, _ = await WebDavHelper.request(
+                client,
+                "DELETE",
+                url,
+                username,
+                password,
+                timeout=30.0,
+            )
+            status = resp.status_code
+            await resp.aclose()
+            # DELETE is idempotent for the player: a concurrent delete is success.
+            if status in {200, 202, 204, 404}:
+                return True, "Success" if status != 404 else "Already deleted"
+            if status in {401, 403}:
+                return False, "WebDAV 没有删除权限（请检查账号 ACL）"
+            if status == 423:
+                return False, "WebDAV 文件正在使用（423 Locked）"
+            return False, f"WebDAV DELETE 失败（HTTP {status}）"
+        except Exception as e:
+            return False, str(e)
 
 
 async def get_source_token(
@@ -1076,6 +1253,184 @@ def _ffmpeg_header_args(headers: Optional[Dict[str, str]]) -> List[str]:
     return ["-headers", "\r\n".join(lines) + "\r\n"]
 
 
+def _run_ffprobe_json(
+    input_url: str,
+    headers: Optional[Dict[str, str]] = None,
+    *,
+    timeout_seconds: Optional[int] = None,
+) -> Dict[str, object]:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-rw_timeout", "15000000",
+    ] + _ffmpeg_header_args(headers) + [
+        "-show_entries", "format=format_name,duration,bit_rate:stream=index,codec_type,codec_name,profile,level,pix_fmt,bits_per_raw_sample,width,height,avg_frame_rate,bit_rate,channels,sample_rate:stream_tags=language,title",
+        "-of", "json",
+        input_url,
+    ]
+    try:
+        process = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_seconds or MEDIA_PROFILE_PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ffprobe timed out") from exc
+    except OSError as exc:
+        raise RuntimeError(f"ffprobe unavailable: {exc}") from exc
+    if process.returncode != 0:
+        detail = (process.stderr or b"").decode("utf-8", errors="ignore").strip().splitlines()
+        raise RuntimeError((detail[-1] if detail else "ffprobe failed")[:240])
+    try:
+        payload = json.loads((process.stdout or b"{}").decode("utf-8", errors="ignore") or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("ffprobe returned invalid json") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("ffprobe returned invalid payload")
+    return payload
+
+
+def _classify_media_profile(payload: Dict[str, object], path: str) -> Dict[str, object]:
+    streams = payload.get("streams") if isinstance(payload, dict) else []
+    streams = streams if isinstance(streams, list) else []
+    video = next((stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "video"), None)
+    audio = next((stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "audio"), None)
+    video_codec = str((video or {}).get("codec_name") or "").lower()
+    video_pix_fmt = str((video or {}).get("pix_fmt") or "").lower()
+    audio_codec = str((audio or {}).get("codec_name") or "").lower()
+    container = os.path.splitext(_normalize_media_path(path))[1].lower()
+    profile: Dict[str, object] = {
+        "has_video": bool(video),
+        "video_codec": video_codec,
+        "video_pix_fmt": video_pix_fmt,
+        "audio_codec": audio_codec,
+        "container": container,
+        "direct_safe": False,
+        "preferred_route": "hls",
+        "reason": "",
+        "duration_seconds": float(((payload.get("format") or {}).get("duration") or 0) or 0),
+        "width": int((video or {}).get("width") or 0),
+        "height": int((video or {}).get("height") or 0),
+        "video_profile": str((video or {}).get("profile") or ""),
+        "video_level": int((video or {}).get("level") or 0),
+        "audio_tracks": [
+            {"index": stream.get("index"), "codec": stream.get("codec_name"), "language": (stream.get("tags") or {}).get("language", "")}
+            for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "audio"
+        ],
+        "subtitle_tracks": [
+            {"index": stream.get("index"), "codec": stream.get("codec_name"), "language": (stream.get("tags") or {}).get("language", "")}
+            for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "subtitle"
+        ],
+    }
+    if not video:
+        profile["reason"] = "no_video_stream"
+    elif container not in {".mp4", ".mov"}:
+        profile["reason"] = f"container_{container.lstrip('.') or 'unknown'}"
+    elif video_codec != "h264":
+        profile["reason"] = f"video_codec_{video_codec or 'unknown'}"
+    elif video_pix_fmt not in {"yuv420p", "yuvj420p"}:
+        profile["reason"] = f"pixel_format_{video_pix_fmt or 'unknown'}"
+    elif audio and audio_codec != "aac":
+        profile["reason"] = f"audio_codec_{audio_codec or 'unknown'}"
+    else:
+        profile.update({"direct_safe": True, "preferred_route": "direct", "reason": "direct_safe"})
+    return profile
+
+
+def _media_profile_cache_key(source: str, path: str, meta: Optional[Dict[str, str]] = None) -> str:
+    payload = {
+        "source": str(source or ""),
+        "path": _normalize_media_path(path),
+        "etag": str((meta or {}).get("etag") or ""),
+        "last_modified": str((meta or {}).get("last-modified") or ""),
+        "size": str((meta or {}).get("content-length") or ""),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _read_cached_media_profile(key: str) -> Optional[Dict[str, object]]:
+    cached = media_profile_cache.get(key)
+    if cached is None:
+        return None
+    media_profile_cache.move_to_end(key)
+    media_profile_counters["cache_hits"] = int(media_profile_counters.get("cache_hits", 0)) + 1
+    return dict(cached)
+
+
+def _cache_media_profile(key: str, profile: Dict[str, object]) -> Dict[str, object]:
+    media_profile_cache[key] = dict(profile)
+    media_profile_cache.move_to_end(key)
+    while len(media_profile_cache) > MEDIA_PROFILE_CACHE_MAX:
+        media_profile_cache.popitem(last=False)
+    return dict(profile)
+
+
+async def _get_media_profile(
+    source: str,
+    path: str,
+    resolved: Optional[PlaybackResolveResult] = None,
+    meta: Optional[Dict[str, str]] = None,
+) -> Dict[str, object]:
+    resolved = resolved or await resolve_media_playback(source, path, evict_on_not_found=False)
+    _raise_for_resolve_result(resolved)
+    meta = meta if meta is not None else await _head_resolved_media(resolved)
+    cache_key = _media_profile_cache_key(source, path, meta)
+    cached = _read_cached_media_profile(cache_key)
+    if cached is not None:
+        return cached
+
+    input_url, input_headers = _hls_input_for_source(source, path, resolved)
+    try:
+        async with media_profile_probe_semaphore:
+            payload = await asyncio.to_thread(_run_ffprobe_json, input_url, input_headers)
+        profile = _classify_media_profile(payload, path)
+    except Exception:
+        media_profile_counters["failed"] = int(media_profile_counters.get("failed", 0)) + 1
+        raise
+
+    media_profile_counters["probed"] = int(media_profile_counters.get("probed", 0)) + 1
+    if not profile.get("has_video"):
+        media_profile_counters["no_video"] = int(media_profile_counters.get("no_video", 0)) + 1
+    elif not profile.get("direct_safe"):
+        media_profile_counters["hls_required"] = int(media_profile_counters.get("hls_required", 0)) + 1
+    return _cache_media_profile(cache_key, profile)
+
+
+def _is_hls_output_compatible(payload: Dict[str, object]) -> bool:
+    streams = payload.get("streams") if isinstance(payload, dict) else []
+    streams = streams if isinstance(streams, list) else []
+    video = next((stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "video"), None)
+    audio = next((stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "audio"), None)
+    if not video or str(video.get("codec_name") or "").lower() != "h264":
+        return False
+    if str(video.get("pix_fmt") or "").lower() not in {"yuv420p", "yuvj420p"}:
+        return False
+    return not audio or str(audio.get("codec_name") or "").lower() == "aac"
+
+
+def _probe_hls_output_compatible(playlist_path: str, timeout=10) -> bool:
+    try:
+        with open(playlist_path, "r", encoding="utf-8") as playlist:
+            segment_uri = next(
+                (
+                    line.strip()
+                    for line in playlist
+                    if line.strip() and not line.lstrip().startswith("#")
+                ),
+                "",
+            )
+        segment_name = os.path.basename(urllib.parse.urlparse(segment_uri).path)
+        if not _is_safe_hls_segment_name(segment_name):
+            return False
+        segment_path = os.path.join(os.path.dirname(playlist_path), segment_name)
+        if not os.path.isfile(segment_path):
+            return False
+        return _is_hls_output_compatible(_run_ffprobe_json(segment_path, timeout_seconds=timeout))
+    except Exception:
+        return False
+
+
 def _build_ffmpeg_cmd(input_url: str, backend: str, headers: Optional[Dict[str, str]] = None) -> List[str]:
     header_args = _ffmpeg_header_args(headers)
     common_input = [
@@ -1088,7 +1443,7 @@ def _build_ffmpeg_cmd(input_url: str, backend: str, headers: Optional[Dict[str, 
         "-rw_timeout", "15000000",
     ] + header_args + ["-i", input_url]
     common_audio = ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
-    common_output = ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1"]
+    common_output = ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "pipe:1"]
 
     if backend == "qsv":
         return [
@@ -1113,7 +1468,7 @@ def _build_ffmpeg_cmd(input_url: str, backend: str, headers: Optional[Dict[str, 
             "-bufsize", "6000k",
             "-look_ahead", "0",
             "-g", "60",
-        ] + common_audio + common_output
+        ] + ["-map", "0:v:0", "-map", "0:a:0?"] + common_audio + common_output
 
     if backend == "vaapi":
         return ["ffmpeg", "-vaapi_device", "/dev/dri/renderD128"] + header_args + ["-i", input_url] + [
@@ -1122,13 +1477,15 @@ def _build_ffmpeg_cmd(input_url: str, backend: str, headers: Optional[Dict[str, 
             "-b:v", "2500k",
             "-maxrate", "3000k",
             "-bufsize", "6000k",
-        ] + common_audio + common_output
+        ] + ["-map", "0:v:0", "-map", "0:a:0?"] + common_audio + common_output
 
     # CPU fallback
     return common_input + [
+        "-map", "0:v:0", "-map", "0:a:0?",
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
+        "-pix_fmt", "yuv420p", "-g", "60",
         "-b:v", "2500k",
         "-maxrate", "3000k",
         "-bufsize", "6000k",
@@ -1207,56 +1564,59 @@ def get_effective_transcode_backends() -> List[str]:
     backends = [b for b in requested if b == "cpu" or _capability_ok(b)]
     return backends or ["cpu"]
 
-def ffmpeg_transcode_generator(input_url: str, headers: Optional[Dict[str, str]] = None):
-    backends = get_effective_transcode_backends()
-    last_error = ""
+class OwnedStream(StreamingResponse):
+    """Release even if ASGI disconnects before the first iteration."""
+    def __init__(self, iterator, release, **kwargs):
+        super().__init__(iterator, **kwargs)
+        self.release = release
 
-    for backend in backends:
-        cmd = _build_ffmpeg_cmd(input_url, backend, headers=headers)
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
+    async def __call__(self, scope, receive, send):
         try:
-            first_chunk = process.stdout.read(32768) if process.stdout else b""
-            if first_chunk:
-                print(f"✅ Transcode backend in use: {backend}")
-                yield first_chunk
-                while True:
-                    chunk = process.stdout.read(32768) if process.stdout else b""
-                    if not chunk:
-                        break
-                    yield chunk
-                return
-
-            if process.poll() is None:
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    retry_chunk = process.stdout.read(32768) if process.stdout else b""
-                    if retry_chunk:
-                        print(f"✅ Transcode backend in use: {backend}")
-                        yield retry_chunk
-                        while True:
-                            chunk = process.stdout.read(32768) if process.stdout else b""
-                            if not chunk:
-                                break
-                            yield chunk
-                        return
-
-            # 读 stderr 时加超时保护，防止阻塞
-            err = b""
-            if process.stderr:
-                import selectors
-                sel = selectors.DefaultSelector()
-                sel.register(process.stderr, selectors.EVENT_READ)
-                ready = sel.select(timeout=3)
-                if ready:
-                    err = process.stderr.read()
-                sel.close()
-            last_error = err.decode("utf-8", errors="ignore")[:500]
-            print(f"⚠️ Transcode backend failed: {backend} | {last_error}")
+            await super().__call__(scope, receive, send)
         finally:
-            _cleanup_process(process)
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    await self.release()
 
-    raise RuntimeError(f"All transcode backends failed. Last error: {last_error or 'unknown error'}")
+
+async def ffmpeg_transcode_generator(input_url, headers=None, budget=20):
+    deadline = time.monotonic() + budget
+    backends = get_effective_transcode_backends()
+    for index, backend in enumerate(backends):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("transcode startup expired")
+        cmd = _build_ffmpeg_cmd(input_url, backend, headers=headers)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        try:
+            try:
+                first = await asyncio.wait_for(proc.stdout.read(32768), remaining / (len(backends)-index))
+            except TimeoutError:
+                if index == len(backends)-1:
+                    raise
+                continue
+            if not first:
+                continue
+            print(f"Transcode backend={backend} first_byte_ms={int((time.monotonic()+budget-deadline)*1000)}")
+            yield first
+            while chunk := await proc.stdout.read(32768):
+                yield chunk
+            if await proc.wait():
+                raise RuntimeError("transcode interrupted")
+            return
+        finally:
+            with anyio.CancelScope(shield=True):
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                await proc.communicate()
+    raise RuntimeError("no transcode backend produced data")
 
 
 def _is_safe_hls_session_id(session_id: str) -> bool:
@@ -1267,13 +1627,19 @@ def _is_safe_hls_segment_name(name: str) -> bool:
     return bool(re.fullmatch(r"seg_\d{5}\.ts", str(name or "")))
 
 
-def _hls_session_id(source: str, path: str, meta: Optional[Dict[str, str]] = None) -> str:
+def _hls_session_id(
+    source: str,
+    path: str,
+    meta: Optional[Dict[str, str]] = None,
+    variant: str = "default",
+) -> str:
     payload = {
         "source": source,
         "path": _normalize_media_path(path),
         "etag": str((meta or {}).get("etag") or ""),
         "last_modified": str((meta or {}).get("last-modified") or ""),
         "size": str((meta or {}).get("content-length") or ""),
+        "variant": variant,
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")[:32]
@@ -1314,38 +1680,13 @@ def _hls_input_for_source(source: str, path: str, resolved: PlaybackResolveResul
     return resolved.url, resolved.headers
 
 
-def _probe_hls_copy_compatible(input_url: str, headers: Optional[Dict[str, str]] = None) -> bool:
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-rw_timeout", "15000000",
-    ] + _ffmpeg_header_args(headers) + [
-        "-show_entries", "stream=codec_type,codec_name",
-        "-of", "json",
-        input_url,
-    ]
-    try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
-        if p.returncode != 0:
-            return False
-        data = json.loads((p.stdout or b"{}").decode("utf-8", errors="ignore") or "{}")
-        streams = data.get("streams") or []
-        video = next((s for s in streams if s.get("codec_type") == "video"), None)
-        audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
-        if not video or str(video.get("codec_name") or "").lower() != "h264":
-            return False
-        return not audio_streams or str(audio_streams[0].get("codec_name") or "").lower() == "aac"
-    except Exception:
-        return False
-
-
 def _common_hls_output_args(session_id: str) -> List[str]:
     session_dir = _hls_session_dir(session_id)
     return [
         "-f", "hls",
-        "-hls_time", "6",
+        "-hls_time", "2",
         "-hls_list_size", "0",
-        "-hls_flags", "independent_segments",
+        "-hls_flags", "independent_segments+temp_file",
         "-hls_base_url", f"/v1/hls/segment/{session_id}/",
         "-hls_segment_filename", os.path.join(session_dir, "seg_%05d.ts"),
         os.path.join(session_dir, "index.m3u8"),
@@ -1372,10 +1713,13 @@ def _build_hls_ffmpeg_cmd(
     ]
     hls_output = _common_hls_output_args(session_id)
 
-    if backend == "copy":
-        return ["ffmpeg"] + reconnect + header_args + ["-i", input_url, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-bsf:v", "h264_mp4toannexb"] + hls_output
-
-    common_audio = ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
+    common_audio = ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "128k", "-ac", "2", "-ar", "48000"]
+    scale_filter = "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    common_video = [
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-profile:v", "main", "-level:v", "4.1", "-bf", "0",
+        "-force_key_frames", "expr:gte(t,n_forced*2)",
+    ]
     if backend == "qsv":
         return [
             "ffmpeg",
@@ -1384,7 +1728,7 @@ def _build_hls_ffmpeg_cmd(
             "-filter_hw_device", "qs",
         ] + reconnect + header_args + [
             "-i", input_url,
-            "-vf", "format=nv12,hwupload=extra_hw_frames=64",
+            "-vf", f"{scale_filter},format=nv12,hwupload=extra_hw_frames=64",
             "-c:v", "h264_qsv",
             "-low_power", "1",
             "-bf", "0",
@@ -1393,20 +1737,22 @@ def _build_hls_ffmpeg_cmd(
             "-bufsize", "6000k",
             "-look_ahead", "0",
             "-g", "60",
-        ] + common_audio + hls_output
+        ] + common_video + common_audio + hls_output
 
     if backend == "vaapi":
         return ["ffmpeg", "-vaapi_device", "/dev/dri/renderD128"] + reconnect + header_args + [
             "-i", input_url,
-            "-vf", "format=nv12,hwupload",
+            "-vf", f"{scale_filter},format=nv12,hwupload",
             "-c:v", "h264_vaapi",
             "-b:v", "2500k",
             "-maxrate", "3000k",
             "-bufsize", "6000k",
-        ] + common_audio + hls_output
+            "-g", "60",
+        ] + common_video + common_audio + hls_output
 
     return ["ffmpeg"] + reconnect + header_args + [
         "-i", input_url,
+        "-vf", f"{scale_filter},format=yuv420p",
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-tune", "zerolatency",
@@ -1414,39 +1760,152 @@ def _build_hls_ffmpeg_cmd(
         "-maxrate", "3000k",
         "-bufsize", "6000k",
         "-g", "60",
-    ] + common_audio + hls_output
+    ] + common_video + common_audio + hls_output
 
 
 def _process_alive(process: Optional[subprocess.Popen]) -> bool:
     return bool(process and process.poll() is None)
 
 
-def _prune_hls_sessions(now: Optional[float] = None) -> None:
+def _hls_session_expiry_reason(info: dict, *, now: Optional[float] = None, process_alive: Optional[bool] = None) -> str:
     now = now or time.time()
+    last_access = float(info.get("last_access") or info.get("created_at") or 0)
+    created_at = float(info.get("created_at") or last_access)
+    alive = _process_alive(info.get("process")) if process_alive is None else bool(process_alive)
+    if alive and not info.get("consumer_seen") and now - created_at >= HLS_UNCONSUMED_TTL_SECONDS:
+        return "unconsumed"
+    if alive and now - last_access >= HLS_ACTIVE_IDLE_TTL_SECONDS:
+        return "active_idle"
+    if not alive and now - last_access >= HLS_COMPLETED_TTL_SECONDS:
+        return "completed_expired"
+    return ""
+
+
+def _hls_active_session_count() -> int:
+    return sum(
+        1
+        for info in hls_sessions.values()
+        if info.get("state") == "starting" or _process_alive(info.get("process"))
+    )
+
+
+def _hls_disk_usage_bytes() -> int:
+    total = 0
+    if not os.path.isdir(HLS_ROOT_DIR):
+        return total
+    for root, _dirs, files in os.walk(HLS_ROOT_DIR):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _cleanup_orphan_hls_dirs() -> None:
+    if not os.path.isdir(HLS_ROOT_DIR):
+        return
+    for name in os.listdir(HLS_ROOT_DIR):
+        target = os.path.join(HLS_ROOT_DIR, name)
+        if os.path.isdir(target) and _is_safe_hls_session_id(name) and name not in hls_sessions:
+            shutil.rmtree(target, ignore_errors=True)
+
+
+def _hls_health_snapshot() -> dict:
+    return {
+        "hls_active": _hls_active_session_count(),
+        "hls_waiting": int(hls_capacity_waiting),
+        "hls_sessions": len(hls_sessions),
+        "hls_started": int(hls_counters.get("started", 0)),
+        "hls_failed": int(hls_counters.get("failed", 0)),
+        "hls_queued_total": int(hls_counters.get("queued_total", 0)),
+        "hls_capacity_rejected": int(hls_counters.get("capacity_rejected", 0)),
+        "hls_pruned": int(hls_counters.get("pruned", 0)),
+        "hls_output_validation_failed": int(hls_counters.get("output_validation_failed", 0)),
+        "hls_unconsumed_pruned": int(hls_counters.get("unconsumed_pruned", 0)),
+        "hls_disk_pruned": int(hls_counters.get("disk_pruned", 0)),
+        "hls_compat_started": int(hls_counters.get("compat_started", 0)),
+        "hls_disk_bytes": _hls_disk_usage_bytes(),
+        "hls_max_disk_bytes": HLS_MAX_DISK_BYTES,
+        "hls_max_active": HLS_MAX_ACTIVE_SESSIONS,
+        "mp4_active": mp4_active, "max_encoders": MAX_ENCODERS,
+    }
+
+
+def _get_hls_session_lock(session_id: str) -> asyncio.Lock:
+    # Locks stay stable for the process lifetime. Removing an unlocked lock is
+    # unsafe because another coroutine may already be queued on it.
+    return hls_session_locks.setdefault(session_id, asyncio.Lock())
+
+
+def _remove_hls_session(session_id: str, *, count_prune: bool = False, reason: str = "") -> None:
+    info = hls_sessions.pop(session_id, None) or {}
+    process = info.get("process")
+    if process is not None:
+        _cleanup_process(process)
+    shutil.rmtree(_hls_session_dir(session_id), ignore_errors=True)
+    if count_prune:
+        hls_counters["pruned"] = int(hls_counters.get("pruned", 0)) + 1
+        if reason == "unconsumed":
+            hls_counters["unconsumed_pruned"] = int(hls_counters.get("unconsumed_pruned", 0)) + 1
+        if reason == "disk_budget":
+            hls_counters["disk_pruned"] = int(hls_counters.get("disk_pruned", 0)) + 1
+
+
+def _prune_hls_sessions(now: Optional[float] = None) -> int:
+    now = now or time.time()
+    removed = 0
     for session_id, info in list(hls_sessions.items()):
-        last_access = float(info.get("last_access") or 0)
-        if now - last_access < HLS_SESSION_TTL_SECONDS:
+        if info.get("state") == "starting" or not _hls_session_expiry_reason(info, now=now):
             continue
-        process = info.get("process")
-        if _process_alive(process):
-            _cleanup_process(process)
-        hls_sessions.pop(session_id, None)
-        shutil.rmtree(_hls_session_dir(session_id), ignore_errors=True)
+        _remove_hls_session(session_id, count_prune=True, reason=_hls_session_expiry_reason(info, now=now))
+        removed += 1
+    return removed
+
+
+def _prune_hls_disk_budget(required_bytes: int = 0) -> None:
+    """Evict completed sessions LRU-first before allocating more HLS output."""
+    while _hls_disk_usage_bytes() + required_bytes > HLS_MAX_DISK_BYTES:
+        candidates = [
+            (float(info.get("last_access") or info.get("created_at") or 0), session_id)
+            for session_id, info in hls_sessions.items()
+            if info.get("state") != "starting" and not _process_alive(info.get("process"))
+        ]
+        if not candidates:
+            raise HlsStorageError("HLS cache is full; wait for an active transcode to finish")
+        _, session_id = min(candidates)
+        _remove_hls_session(session_id, count_prune=True, reason="disk_budget")
+
+
+async def periodic_hls_prune_loop() -> None:
+    while True:
+        try:
+            await asyncio.sleep(HLS_PRUNE_INTERVAL_SECONDS)
+            async with hls_capacity_condition:
+                _prune_hls_sessions()
+                hls_capacity_condition.notify_all()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"Periodic HLS prune failed: {e}")
 
 
 def _start_hls_process(
     session_id: str,
     input_url: str,
     headers: Optional[Dict[str, str]],
-    prefer_copy: bool,
+    variant: str,
+    stopped, deadline,
 ) -> tuple[subprocess.Popen, str]:
     session_dir = _hls_session_dir(session_id)
     os.makedirs(session_dir, exist_ok=True)
     playlist_path = _hls_playlist_path(session_id)
-    backends = (["copy"] if prefer_copy else []) + get_effective_transcode_backends()
+    backends = ["cpu"] if variant == "compat" else get_effective_transcode_backends()
     last_error = ""
 
-    for backend in backends:
+    for index, backend in enumerate(backends):
+        if stopped.is_set() or time.monotonic() >= deadline:
+            break
         for filename in os.listdir(session_dir):
             if filename == "hls.log" or filename.endswith(".tmp"):
                 continue
@@ -1454,24 +1913,28 @@ def _start_hls_process(
             if os.path.isfile(target):
                 os.unlink(target)
         cmd = _build_hls_ffmpeg_cmd(input_url, session_id, backend, headers=headers)
-        log_path = os.path.join(session_dir, "hls.log")
-        log_file = open(log_path, "ab", buffering=0)
-        process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log_file)
-        setattr(process, "_tikplayer_log_file", log_file)
-        deadline = time.time() + HLS_READY_TIMEOUT_SECONDS
-        while time.time() < deadline:
-            if _playlist_ready(playlist_path):
-                print(f"✅ HLS backend in use: {backend} session={session_id}")
-                return process, backend
-            if process.poll() is not None:
-                break
-            time.sleep(0.25)
-        last_error = f"{backend} failed to produce playlist"
-        _cleanup_process(process)
+        process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ready = False
+        limit = time.monotonic() + min(HLS_READY_TIMEOUT_SECONDS,
+                                      (deadline - time.monotonic()) / (len(backends)-index))
         try:
-            log_file.close()
-        except Exception:
-            pass
+            while not stopped.is_set() and time.monotonic() < limit:
+                if _playlist_ready(playlist_path):
+                    if _probe_hls_output_compatible(playlist_path, max(.1, min(3, limit-time.monotonic()))):
+                        if stopped.is_set() or time.monotonic() >= deadline:
+                            break
+                        ready = True
+                        print(f"HLS backend in use: {backend}")
+                        return process, backend
+                    hls_counters["output_validation_failed"] += 1
+                    break
+                if process.poll() is not None:
+                    break
+                stopped.wait(.1)
+            last_error = f"{backend} failed to produce playlist"
+        finally:
+            if not ready:
+                _cleanup_process(process)
 
     raise RuntimeError(last_error or "HLS playlist generation failed")
 
@@ -1491,49 +1954,142 @@ async def _head_resolved_media(resolved: PlaybackResolveResult) -> Dict[str, str
         return {
             key.lower(): value
             for key, value in resp.headers.items()
-            if key.lower() in {"content-length", "etag", "last-modified"}
+            if key.lower() in {"content-length", "etag", "last-modified", "accept-ranges"}
         }
     except Exception:
         return {}
 
 
-async def _ensure_hls_session(source: str, path: str) -> str:
+async def _notify_hls_capacity_waiters() -> None:
+    async with hls_capacity_condition:
+        hls_capacity_condition.notify_all()
+
+
+async def _reserve_hls_capacity(session_id: str, source: str, path: str, variant: str) -> None:
+    global hls_capacity_waiting
+    deadline = asyncio.get_running_loop().time() + HLS_CAPACITY_WAIT_TIMEOUT_SECONDS
+    queued = False
+    async with hls_capacity_condition:
+        try:
+            while (_hls_active_session_count() >= HLS_MAX_ACTIVE_SESSIONS or
+                   _hls_active_session_count() + mp4_active >= MAX_ENCODERS):
+                if not queued:
+                    queued = True
+                    hls_capacity_waiting += 1
+                    hls_counters["queued_total"] = int(hls_counters.get("queued_total", 0)) + 1
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    hls_counters["capacity_rejected"] = int(hls_counters.get("capacity_rejected", 0)) + 1
+                    raise HlsCapacityError("hls capacity wait timed out")
+                try:
+                    await asyncio.wait_for(hls_capacity_condition.wait(), timeout=min(0.5, remaining))
+                except asyncio.TimeoutError:
+                    pass
+
+            now = time.time()
+            hls_sessions[session_id] = {
+                "source": source,
+                "path": _normalize_media_path(path),
+                "process": None,
+                "backend": "",
+                "variant": variant,
+                "state": "starting",
+                "created_at": now,
+                "last_access": now,
+                "consumer_seen": False,
+            }
+        finally:
+            if queued:
+                hls_capacity_waiting = max(0, hls_capacity_waiting - 1)
+
+
+starts = {}
+
+
+async def shared_start(source, path, variant, request, budget):
+    """A waiter may leave without cancelling another client's start."""
+    key = (source, path, variant)
+    record = starts.get(key)
+    if record is None:
+        task = asyncio.create_task(_ensure_hls_session(source, path, variant))
+        record = starts[key] = [task, 0]
+    task = record[0]
+    record[1] += 1
+    try:
+        async with asyncio.timeout(budget):
+            while not task.done():
+                if request and await request.is_disconnected():
+                    raise ConnectionAbortedError()
+                await asyncio.wait({task}, timeout=.2)
+            return task.result()
+    finally:
+        record[1] -= 1
+        if not record[1]:
+            starts.pop(key, None)
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def _ensure_hls_session(source: str, path: str, variant: str = "default") -> str:
+    if variant not in {"default", "compat"}:
+        raise RuntimeError("invalid_hls_variant")
+    deadline = time.monotonic() + HLS_READY_TIMEOUT_SECONDS
     resolved = await resolve_media_playback(source, path, evict_on_not_found=False)
     _raise_for_resolve_result(resolved)
     meta = await _head_resolved_media(resolved)
-    session_id = _hls_session_id(source, path, meta)
+    session_id = _hls_session_id(source, path, meta, variant)
     input_url, input_headers = _hls_input_for_source(source, path, resolved)
+    session_lock = _get_hls_session_lock(session_id)
 
-    async with hls_session_lock:
-        _prune_hls_sessions()
-        current = hls_sessions.get(session_id)
-        if current:
-            current["last_access"] = time.time()
-            if _playlist_ready(_hls_playlist_path(session_id)) and (
-                _process_alive(current.get("process")) or os.path.exists(_hls_playlist_path(session_id))
-            ):
-                return session_id
-            process = current.get("process")
-            if _process_alive(process):
-                _cleanup_process(process)
+    async with session_lock:
+        async with hls_capacity_condition:
+            _prune_hls_sessions()
+            current = hls_sessions.get(session_id)
+            if current:
+                current["last_access"] = time.time()
+                if _playlist_ready(_hls_playlist_path(session_id)):
+                    return session_id
+                _remove_hls_session(session_id)
+                hls_capacity_condition.notify_all()
 
-        prefer_copy = await asyncio.to_thread(_probe_hls_copy_compatible, input_url, input_headers)
-        process, backend = await asyncio.to_thread(
-            _start_hls_process,
-            session_id,
-            input_url,
-            input_headers,
-            prefer_copy,
-        )
-        hls_sessions[session_id] = {
-            "source": source,
-            "path": _normalize_media_path(path),
-            "process": process,
-            "backend": backend,
-            "created_at": time.time(),
-            "last_access": time.time(),
-        }
-        return session_id
+        async with hls_capacity_condition:
+            _prune_hls_disk_budget()
+        queued_at = time.monotonic()
+        await _reserve_hls_capacity(session_id, source, path, variant)
+        reserved_at = time.monotonic()
+
+        stopped = threading.Event()
+        worker = None
+        try:
+            profile = await _get_media_profile(source, path, resolved=resolved, meta=meta)
+            if not profile.get("has_video"):
+                raise RuntimeError("no_video_stream")
+            worker = asyncio.create_task(asyncio.to_thread(
+                _start_hls_process, session_id, input_url, input_headers, variant, stopped, deadline))
+            process, backend = await asyncio.shield(worker)
+            async with hls_capacity_condition:
+                now = time.time()
+                hls_sessions[session_id].update(process=process, backend=backend,
+                    state="ready", created_at=now, last_access=now)
+                hls_counters["started"] += 1
+                if variant == "compat":
+                    hls_counters["compat_started"] += 1
+                hls_capacity_condition.notify_all()
+            print(f"HLS ready backend={backend} queue_ms={int((reserved_at-queued_at)*1000)} "
+                  f"prepare_ms={int((time.monotonic()-reserved_at)*1000)}")
+            return session_id
+        except BaseException:
+            stopped.set()
+            if worker:
+                result, = await asyncio.gather(worker, return_exceptions=True)
+                if isinstance(result, tuple):
+                    _cleanup_process(result[0])
+            async with hls_capacity_condition:
+                hls_counters["failed"] += 1
+                _remove_hls_session(session_id)
+                hls_capacity_condition.notify_all()
+            raise
 
 # --- Logic ---
 def _migrate_legacy_configs() -> None:
@@ -1568,13 +2124,12 @@ def load_config() -> List[dict]:
             sources = json.load(f)
         return _apply_env_overrides(sources)
     except Exception as e:
-        print(f"Error: {e}")
-        return []
+        raise RuntimeError("source_config_invalid") from e
 
 def save_config(sources: List[dict]):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(sources, f, indent=2, ensure_ascii=False)
+    store = JsonConfigStore(CONFIG_FILE)
+    with store.locked():
+        store.write_atomic(sources)
 
 
 
@@ -1584,7 +2139,13 @@ def _normalize_folder_item(raw: dict) -> dict:
     ftype = str(raw.get("type") or "direct").strip().lower()
     if ftype not in {"direct", "group"}:
         ftype = "direct"
-    icon = str(raw.get("icon") or ("📂" if ftype == "group" else "📁"))
+    raw_icon = str(raw.get("icon") or "").strip()
+    if raw_icon in {"📂", "folder-open"}:
+        icon = "folder-open"
+    elif raw_icon in {"📁", "folder"}:
+        icon = "folder"
+    else:
+        icon = "folder-open" if ftype == "group" else "folder"
     source = str(raw.get("source") or "")
     fid = str(raw.get("id") or "").strip() or uuid.uuid4().hex
     enabled = bool(raw.get("enabled", True))
@@ -1609,81 +2170,154 @@ def _normalize_folder_item(raw: dict) -> dict:
 
 
 def _load_folders_config() -> List[dict]:
-    _migrate_legacy_configs()
-    if not os.path.exists(FOLDER_CONFIG_FILE):
-        return []
-    try:
-        with open(FOLDER_CONFIG_FILE, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if not isinstance(data, list):
-            data = []
-        normalized = [_normalize_folder_item(item if isinstance(item, dict) else {}) for item in data]
-        # rewrite if missing ids/fields migrated
-        _save_folders_config(normalized)
-        return normalized
-    except Exception as e:
-        print(f"Error: {e}")
-        return []
+    data = JsonConfigStore(FOLDER_CONFIG_FILE).read()['items']
+    # Legacy entries get deterministic IDs during read, without writing files.
+    normalized = []
+    for index, item in enumerate(data):
+        raw = dict(item)
+        if not raw.get('id'):
+            raw['id'] = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(item, sort_keys=True, ensure_ascii=False) + ':' + str(index)).hex
+        normalized.append(_normalize_folder_item(raw))
+    return normalized
 
 
 def _save_folders_config(folders: List[dict]) -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(FOLDER_CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(folders, f, indent=2, ensure_ascii=False)
-
-async def deep_scan_alist(client: httpx.AsyncClient, base_url: str, token: str, root_path: str, source_name: str) -> List[dict]:
-    results = []
-    if not root_path: root_path = "/"
-    queue = [root_path]
-    clean_base_url = base_url.rstrip('/').replace('/dav', '')
-    
-    while queue:
-        current_path = queue.pop(0)
-        files = await AlistHelper.list_files(client, clean_base_url, token, current_path)
-        for item in files:
-            full_path = os.path.join(current_path, item['name']).replace('\\', '/')
-            if item['is_dir']:
-                queue.append(full_path)
-            else:
-                ext = os.path.splitext(item['name'])[1].lower()
-                if ext in MEDIA_EXTENSIONS:
-                    is_img = ext in {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'}
-                    results.append({
-                        "source": source_name, "path": full_path, 
-                        "thumb": item.get('thumb', ''), "type": "image" if is_img else "video"
-                    })
-    return results
+    store = JsonConfigStore(FOLDER_CONFIG_FILE)
+    with store.locked():
+        store.write_atomic(folders)
 
 
-async def deep_scan_webdav(client: httpx.AsyncClient, base_url: str, username: str, password: str, root_path: str, source_name: str) -> List[dict]:
-    results = []
-    queue = [root_path or "/"]
-    seen_dirs = set()
+def _initialize_folder_config():
+    """Startup-only migration; ordinary GETs never rewrite configuration."""
+    _migrate_legacy_configs()
+    store = JsonConfigStore(FOLDER_CONFIG_FILE)
+    snapshot = store.read()
+    normalized = _load_folders_config()
+    if normalized != snapshot['items']:
+        store.replace(normalized, snapshot['revision'])
 
-    while queue:
-        current_path = _normalize_media_path(queue.pop(0))
-        if current_path in seen_dirs:
-            continue
-        seen_dirs.add(current_path)
-        files, err, _ = await WebDavHelper.list_files_with_error(client, base_url, username, password, current_path)
-        if err:
-            print(f"WebDAV scan failed for source '{source_name}' path '{current_path}': {err}")
-            continue
-        for item in files:
-            full_path = os.path.join(current_path, item.get('name', '')).replace('\\', '/')
-            if item.get('is_dir'):
-                queue.append(full_path)
-            else:
-                ext = os.path.splitext(item.get('name', ''))[1].lower()
-                if ext in MEDIA_EXTENSIONS:
-                    is_img = ext in {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'}
-                    results.append({
-                        "source": source_name,
-                        "path": full_path,
-                        "thumb": "",
-                        "type": "image" if is_img else "video"
-                    })
-    return results
+async def deep_scan_alist(client, base_url, token, root_path, source_name) -> ScanResult:
+    async def listing(path):
+        return await AlistHelper.list_files_with_error(client, base_url, token, path)
+    return await scan_tree(listing, root_path, source_name, MEDIA_EXTENSIONS)
+
+
+async def deep_scan_webdav(client, base_url, username, password, root_path, source_name) -> ScanResult:
+    async def listing(path):
+        files, error, _ = await WebDavHelper.list_files_with_error(client, base_url, username, password, path)
+        return files, error
+    return await scan_tree(listing, root_path, source_name, MEDIA_EXTENSIONS)
+
+
+def _config_revision(sources):
+    return hashlib.sha256(json.dumps(sources, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _source_error_code(error):
+    text = str(error or '').lower()
+    if any(word in text for word in ('auth', '401', '403', 'token', 'password')):
+        return 'auth_failed'
+    if 'timeout' in text or 'timed out' in text:
+        return 'timeout'
+    if '429' in text:
+        return 'rate_limited'
+    return 'upstream_unavailable'
+
+
+def _active_roots(sources):
+    return [(src['name'], root) for src in sources if _source_random_enabled(src)
+            for root in _selected_paths_from_conf(src)]
+
+
+def _filter_configured_pool(sources, pool):
+    roots = _active_roots(sources)
+    return [media for media in pool if any(media.get('source') == name and
+        _path_in_scope(media.get('path', ''), root) for name, root in roots)
+        and not any(is_temporary(part) for part in media.get('path', '').split('/'))]
+
+
+def _configured_instances(sources):
+    instances = {}
+    for src in sources:
+        name = src['name']
+        old = alist_instances.get(name, {})
+        same = old.get('url') == src['url'] and old.get('conf', {}).get('username', '') == src.get('username', '')
+        instances[name] = {'url': src['url'], 'token': old.get('token', '') if same else '', 'conf': dict(src)}
+    return instances
+
+
+def _restore_catalog_snapshot(sources):
+    global video_pool, alist_instances
+    CATALOG_STORE.initialize()
+    CATALOG_STORE.configure_roots(_active_roots(sources), _config_revision(sources))
+    if CATALOG_READ_ENABLED:
+        video_pool = CATALOG_STORE.load_pool()
+    else:
+        try:
+            with open(os.path.join(DATA_DIR, 'directory_checkpoint.json'), encoding='utf-8') as stream:
+                video_pool = json.load(stream)
+        except FileNotFoundError:
+            video_pool = []
+        video_pool = _filter_configured_pool(sources, video_pool)
+    alist_instances = _configured_instances(sources)
+    for src in sources:
+        source_health[src['name']] = {'status': 'unknown', 'error': '', 'last_attempt': None}
+
+
+async def _verify_root_sample(client, src, instance, root, entries):
+    filename = os.path.join(DATA_DIR, 'root_canaries.json')
+    try:
+        with open(filename, encoding='utf-8') as stream:
+            samples = json.load(stream)
+    except FileNotFoundError:
+        samples = {}
+    except (ValueError, OSError):
+        return False
+    key = hashlib.sha256((src['name'] + '|' + root).encode()).hexdigest()
+    sample = samples.get(key)
+    if not sample:
+        if not entries:
+            return False
+        sample = {'path': entries[0]['path']}
+    paths = {item['path'] for item in entries}
+    if sample['path'] not in paths:
+        return False
+    try:
+        if _normalize_source_driver_value(src.get('driver')) == 'webdav':
+            url = WebDavHelper.build_url(src['url'], sample['path'])
+            auth = WebDavHelper.get_auth(src.get('username', ''), src.get('password', ''),
+                                         instance['conf'].get('webdav_auth_mode', 'basic'))
+            headers = {}
+        else:
+            details, error = await AlistHelper.get_file_details_with_error(client, src['url'], instance['token'], sample['path'])
+            if error or not details:
+                return False
+            url = details.get('raw_url') or _build_alist_proxy_url(src['url'], sample['path'])
+            headers = {} if details.get('raw_url') else AlistHelper.get_headers(instance['token'])
+            auth = None
+        fingerprint = await range_fingerprint(client, url, headers=headers, auth=auth)
+        if not fingerprint:
+            return False
+        if 'fingerprint' in sample and sample['fingerprint'] != fingerprint:
+            return False
+        # Another source may have published its sample while HTTP was awaited.
+        # Re-read and merge; the following file operations contain no await.
+        try:
+            with open(filename, encoding='utf-8') as stream:
+                samples = json.load(stream)
+        except FileNotFoundError:
+            samples = {}
+        samples[key] = {'path': sample['path'], 'fingerprint': fingerprint}
+        os.makedirs(DATA_DIR, exist_ok=True)
+        temporary = filename + '.tmp'
+        with open(temporary, 'w', encoding='utf-8') as stream:
+            json.dump(samples, stream, ensure_ascii=False)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, filename)
+        return True
+    except Exception:
+        return False
+
 
 def _reload_snapshot_unlocked() -> dict:
     return {
@@ -1712,6 +2346,13 @@ def _reload_snapshot_unlocked() -> dict:
         "total_completed": int(reload_state.get("total_completed", 0)),
         "total_failed": int(reload_state.get("total_failed", 0)),
     }
+
+
+def _app_ready_from_reload_snapshot(snapshot: dict) -> bool:
+    return (
+        int(snapshot.get("total_completed", 0))
+        + int(snapshot.get("total_failed", 0))
+    ) > 0
 
 
 async def _reload_set_progress(
@@ -1752,174 +2393,105 @@ async def _reload_set_progress(
         reload_state["progress_percent"] = round(min(99.0, (completed / total) * 100.0), 2)
 
 
-async def _run_reload_once() -> None:
+async def _run_reload_once() -> dict:
     global alist_instances, video_pool
     async with scan_lock:
-        sources = load_config()
-        planned_paths = sum(len(_selected_paths_from_conf(src)) for src in sources if _source_random_enabled(src))
-        total_units = max(2, 1 + len(sources) + planned_paths + 1)
-        completed_units = 0
-        sources_done = 0
-        paths_done = 0
+        sources = copy.deepcopy(load_config())
+        revision = _config_revision(sources)
+        CATALOG_STORE.initialize()
+        CATALOG_STORE.configure_roots(_active_roots(sources), revision)
+        instances = _configured_instances(sources)
+        await _reload_set_progress(stage='scanning', detail='正在逐源更新目录',
+            total_units=max(1, len(sources)), completed_units=0, sources_total=len(sources))
+        semaphore = asyncio.Semaphore(2)
+        async with httpx.AsyncClient(limits=httpx.Limits(max_connections=8, max_keepalive_connections=4)) as client:
+            async def scan_source(src):
+                async with semaphore:
+                    name, driver = src['name'], _normalize_source_driver_value(src.get('driver'))
+                    username, password = src.get('username') or '', src.get('password') or ''
+                    roots = _selected_paths_from_conf(src) if _source_random_enabled(src) else []
+                    outcomes = []
+                    try:
+                        if driver == 'webdav':
+                            ok, error, mode = await WebDavHelper.test_auth(client, src['url'], username, password,
+                                (_selected_paths_from_conf(src) or ['/'])[0])
+                            token = 'webdav' if ok else ''
+                            if mode:
+                                instances[name]['conf']['webdav_auth_mode'] = mode
+                        else:
+                            token, error = await get_source_token(client, src['url'], username, password, verify_cached=True)
+                        if not token:
+                            instances[name]['health_error'] = _source_error_code(error)
+                            return name, instances[name], roots, [ScanResult(complete=False, error_code=instances[name]['health_error']) for _ in roots], 'offline'
+                        instances[name]['token'] = token
+                        for root in roots:
+                            try:
+                                if driver == 'webdav':
+                                    result = await asyncio.wait_for(deep_scan_webdav(client, src['url'], username, password, root, name), 330)
+                                else:
+                                    result = await asyncio.wait_for(deep_scan_alist(client, src['url'], token, root, name), 330)
+                            except Exception as exc:
+                                result = ScanResult(complete=False, error_code=type(exc).__name__)
+                            result.identity_verified = False
+                            if result.complete:
+                                result.identity_verified = await _verify_root_sample(client, src, instances[name], root, result.entries)
+                            outcomes.append(result)
+                        state = 'online' if all(r.complete for r in outcomes) else ('degraded' if any(r.entries for r in outcomes) else 'offline')
+                        return name, instances[name], roots, outcomes, state
+                    except Exception as exc:
+                        return name, instances[name], roots, [ScanResult(complete=False, error_code=type(exc).__name__) for _ in roots], 'offline'
+            scanned = await asyncio.gather(*(scan_source(src) for src in sources))
 
-        await _reload_set_progress(
-            stage="preparing",
-            detail=f"准备扫描 {len(sources)} 个源",
-            total_units=total_units,
-            completed_units=completed_units,
-            sources_total=len(sources),
-            sources_done=sources_done,
-            paths_total=planned_paths,
-            paths_done=paths_done,
-            current_source="",
-            current_path="",
-        )
-
-        new_instances = {}
-        new_video_pool = []
-        async with httpx.AsyncClient() as client:
-            for src in sources:
-                name = src['name']
-                url = src['url']
-                driver = _normalize_source_driver_value(src.get('driver') or src.get('type') or src.get('driver_name'))
-                username = src.get('username') or ""
-                password = src.get('password') or ""
-                selected_paths = _selected_paths_from_conf(src)
-                random_enabled = _source_random_enabled(src)
-
-                token = ""
-                login_err = None
-                auth_mode = ""
-                if driver == "webdav":
-                    ok, login_err, auth_mode = await WebDavHelper.test_auth(
-                        client, url, username, password, selected_paths[0] if selected_paths else "/"
-                    )
-                    if ok:
-                        token = "webdav"
-                else:
-                    token, login_err = await get_source_token(client, url, username, password, verify_cached=True)
-                sources_done += 1
-                completed_units += 1
-                await _reload_set_progress(
-                    stage="login",
-                    detail=f"{name} 登录{'成功' if token else '失败'}",
-                    completed_units=completed_units,
-                    sources_done=sources_done,
-                    paths_done=paths_done,
-                    current_source=name,
-                    current_path="",
-                )
-
-                if token:
-                    normalized_conf = dict(src)
-                    normalized_conf["driver"] = driver
-                    normalized_conf["selected_paths"] = selected_paths
-                    normalized_conf["random_enabled"] = random_enabled
-                    if auth_mode:
-                        normalized_conf["webdav_auth_mode"] = auth_mode
-                    new_instances[name] = {"token": token, "url": url, "conf": normalized_conf}
-                    if not random_enabled:
-                        await _reload_set_progress(
-                            stage="skipped",
-                            detail=f"{name} 已禁用随机，跳过扫描",
-                            completed_units=completed_units,
-                            sources_done=sources_done,
-                            paths_done=paths_done,
-                            current_source=name,
-                            current_path="",
-                        )
-                        continue
-                    source_count = 0
-                    print(f"📂 扫描源 '{name}' 的选定路径: {selected_paths}")
-                    for root in selected_paths:
-                        await _reload_set_progress(
-                            stage="scanning",
-                            detail=f"{name} 扫描 {root}",
-                            completed_units=completed_units,
-                            sources_done=sources_done,
-                            paths_done=paths_done,
-                            current_source=name,
-                            current_path=root,
-                        )
-                        try:
-                            if driver == "webdav":
-                                videos = await deep_scan_webdav(client, url, username, password, root, name)
-                            else:
-                                videos = await deep_scan_alist(client, url, token, root, name)
-                        except Exception as e:
-                            print(f"Reload scan failed for source '{name}' path '{root}': {e}")
-                            videos = []
-                        new_video_pool.extend(videos)
-                        source_count += len(videos)
-                        paths_done += 1
-                        completed_units += 1
-                        await _reload_set_progress(
-                            stage="scanning",
-                            detail=f"{name} 完成 {root} (+{len(videos)})",
-                            completed_units=completed_units,
-                            sources_done=sources_done,
-                            paths_done=paths_done,
-                            current_source=name,
-                            current_path=root,
-                        )
-                    print(f"   └─ 源 '{name}' 共扫描到 {source_count} 个媒体文件")
-                else:
-                    if login_err:
-                        print(f"Reload login failed for source '{name}': {login_err}")
-                    skipped_paths = len(selected_paths) if random_enabled else 0
-                    paths_done += skipped_paths
-                    completed_units += skipped_paths
-                    await _reload_set_progress(
-                        stage="skipped",
-                        detail=f"{name} 登录失败，跳过 {skipped_paths} 路径",
-                        completed_units=completed_units,
-                        sources_done=sources_done,
-                        paths_done=paths_done,
-                            current_source=name,
-                            current_path="",
-                        )
-
-        # 同一后端路径仅保留一条，避免多源重叠导致重复随机
-        deduped_pool: List[Dict[str, str]] = []
-        seen_keys = set()
-        for media in new_video_pool:
-            src_name = str(media.get("source") or "")
-            media_path = _normalize_media_path(str(media.get("path") or "/"))
-            src_instance = new_instances.get(src_name, {})
-            src_conf = src_instance.get("conf", {})
-            clean_base = str(src_instance.get("url", "")).rstrip('/')
-            if _normalize_source_driver_value(src_conf.get("driver")) != "webdav":
-                clean_base = clean_base.replace('/dav', '')
-            key = f"{clean_base}|{media_path}"
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            if media.get("path") != media_path:
-                media = dict(media)
-                media["path"] = media_path
-            deduped_pool.append(media)
-        if len(deduped_pool) != len(new_video_pool):
-            print(f"🔁 去重随机池: {len(new_video_pool)} -> {len(deduped_pool)}")
-        new_video_pool = deduped_pool
-
-        await _reload_set_progress(
-            stage="finalizing",
-            detail=f"应用刷新结果，媒体总数 {len(new_video_pool)}",
-            completed_units=max(completed_units, total_units - 1),
-            sources_done=sources_done,
-            paths_done=paths_done,
-            current_source="",
-            current_path="",
-        )
-
-        alist_instances = new_instances
-        if new_video_pool:
-            random.shuffle(new_video_pool)
-            video_pool = new_video_pool
-        elif not sources:
-            video_pool = []
+        # There are no awaits between checking config and publishing transactions.
+        # A concurrent source edit cannot publish a stale scan over the new config.
+        current = load_config()
+        if _config_revision(current) != revision:
+            CATALOG_STORE.configure_roots(_active_roots(current), _config_revision(current))
+            video_pool = CATALOG_STORE.load_pool() if CATALOG_READ_ENABLED else _filter_configured_pool(current, video_pool)
+            _save_directory_checkpoint(video_pool)
+            alist_instances = _configured_instances(current)
+            return {'status': 'superseded', 'error': 'configuration_changed'}
+        failures = 0
+        for name, instance, roots, results, state in scanned:
+            has_any_entries = any(r.entries for r in results)
+            frozen_detected = False
+            for root, result in zip(roots, results):
+                summary = CATALOG_STORE.apply_scan(name, root, result.entries, result.complete,
+                    error=result.error_code, revision=revision,
+                    allow_deletions=getattr(result, 'identity_verified', False))
+                if summary.get('status') == 'deletion_frozen':
+                    frozen_detected = True
+                    if state != 'offline':
+                        state = 'degraded' if has_any_entries else 'offline'
+            source_health[name] = {'status': state, 'error': '' if state == 'online' else 'source_degraded',
+                'last_attempt': int(time.time())}
+            roots_status = CATALOG_STORE.get_status(source=name)
+            source_health[name]['last_success'] = max((r.get('last_success') or 0 for r in roots_status), default=0) or None
+            if state == 'offline':
+                source_health[name]['error'] = instance.get('health_error') or next((r.error_code for r in results if r.error_code), 'deletion_frozen' if frozen_detected else 'upstream_unavailable')
+            if state != 'online':
+                failures += 1
+        alist_instances = instances
+        for removed_source in set(source_health) - set(instances):
+            source_health.pop(removed_source, None)
+        if CATALOG_READ_ENABLED:
+            video_pool = CATALOG_STORE.load_pool()
         else:
-            video_pool = []
+            # Safety release: scans may add media but cannot erase old records.
+            # SQLite runs in shadow until the 48-hour gate passes.
+            kept = {(m['source'], m['path']): m for m in _filter_configured_pool(sources, video_pool)}
+            accepted = {(m['source'], m['path']) for m in CATALOG_STORE.load_pool()}
+            for name, _, roots, results, _ in scanned:
+                for result in results:
+                    if result.complete:
+                        kept.update({(name, m['path']): m for m in result.entries if (name, m['path']) in accepted})
+            video_pool = list(kept.values())
+        _save_directory_checkpoint(video_pool)
+        random.shuffle(video_pool)
+        CATALOG_STORE.purge_tombstones()
+        await _reload_set_progress(stage='finalizing', detail=f'目录 {len(video_pool)} 条，异常源 {failures}',
+            completed_units=len(sources), sources_done=len(sources), current_source='', current_path='')
+        return {'status': 'degraded' if failures else 'success', 'failed_sources': failures}
 
 
 async def _reload_worker_loop() -> None:
@@ -1953,10 +2525,11 @@ async def _reload_worker_loop() -> None:
 
         started = time.perf_counter()
         err = ""
+        result = {}
         try:
-            await _run_reload_once()
+            result = await _run_reload_once()
         except Exception as e:
-            err = str(e)
+            err = type(e).__name__
             print(f"Reload job failed: {err}")
 
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -1974,13 +2547,15 @@ async def _reload_worker_loop() -> None:
                 reload_state["progress_detail"] = err[:200]
                 reload_state["total_failed"] = int(reload_state.get("total_failed", 0)) + 1
             else:
-                reload_state["last_result"] = "success"
+                reload_state["last_result"] = (result or {}).get("status", "success")
                 reload_state["progress_stage"] = "completed"
                 reload_state["progress_detail"] = "完成"
                 reload_state["total_completed"] = int(reload_state.get("total_completed", 0)) + 1
+        if not initial_reload_complete_event.is_set():
+            initial_reload_complete_event.set()
 
 
-async def request_reload(reason: str = "manual", dedupe: bool = False) -> dict:
+async def request_reload(reason: str = "manual", dedupe: bool = True) -> dict:
     global reload_worker_task
     accepted = True
     async with reload_state_lock:
@@ -2019,6 +2594,9 @@ def _record_stream_result(
     message: str = "",
     path: str = "",
 ) -> None:
+    if PROBE_CONTEXT.get():
+        return
+
     now = time.time()
     path_hash = ""
     if path:
@@ -2099,43 +2677,31 @@ def _stream_health_snapshot(window_sec: int) -> dict:
     }
 
 
-async def _prune_stale_media_once(sample_size: int = 120) -> dict:
-    if shared_http_client is None:
-        return {"sample_size": int(sample_size), "checked": 0, "removed": 0, "skipped": 0, "note": "http client not ready"}
-    if scan_lock.locked():
-        return {"sample_size": int(sample_size), "checked": 0, "removed": 0, "skipped": 0, "note": "scan in progress"}
-    if not video_pool:
-        return {"sample_size": int(sample_size), "checked": 0, "removed": 0, "skipped": 0, "note": "empty pool"}
-
-    sample_size = max(10, min(int(sample_size), 1000))
-    snapshot = list(video_pool)
-    candidates = random.sample(snapshot, min(sample_size, len(snapshot)))
-    checked = 0
-    removed = 0
-    skipped = 0
-
-    for media in candidates:
-        source = str(media.get("source") or "")
-        path = str(media.get("path") or "")
-        if not source or not path or source not in alist_instances:
-            skipped += 1
-            continue
-        checked += 1
-        exists, err = await _probe_media_exists(alist_instances[source], path)
-        if err:
-            continue
-        if exists is False:
-            _evict_media_from_pool(source, _normalize_media_path(path))
-            removed += 1
-
-    stream_counters["last_prune"] = {
-        "ts": int(time.time()),
-        "sample_size": sample_size,
-        "checked": checked,
-        "removed": removed,
-        "skipped": skipped,
+def _playback_profile_health_snapshot() -> dict:
+    return {
+        "media_profile_probed": int(media_profile_counters.get("probed", 0)),
+        "media_profile_cache_hits": int(media_profile_counters.get("cache_hits", 0)),
+        "media_profile_failed": int(media_profile_counters.get("failed", 0)),
+        "media_profile_no_video": int(media_profile_counters.get("no_video", 0)),
+        "media_profile_hls_required": int(media_profile_counters.get("hls_required", 0)),
+        "playback_route_starts": playback_debug_counters.get("route_starts", {}),
+        "playback_no_frame_fallbacks": int(playback_debug_counters.get("no_frame_fallbacks", 0)),
     }
-    return {"sample_size": sample_size, "checked": checked, "removed": removed, "skipped": skipped}
+
+
+async def _prune_stale_media_once(sample_size=120):
+    # A transient 404 is not evidence for permanent deletion. Only complete
+    # scans and explicit verified user operations can remove catalog entries.
+    await request_reload(reason='verification', dedupe=True)
+    return {'sample_size': sample_size, 'checked': 0, 'removed': 0, 'skipped': 0,
+            'note': 'verification_queued'}
+
+
+async def periodic_catalog_refresh():
+    interval = max(60, int(os.getenv('TIKPLAYER_REFRESH_INTERVAL_SECONDS', '300')))
+    while True:
+        await asyncio.sleep(interval)
+        await request_reload(reason='periodic', dedupe=True)
 
 
 async def periodic_stale_prune_loop() -> None:
@@ -2159,10 +2725,16 @@ async def periodic_stale_prune_loop() -> None:
 # --- API ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global shared_http_client, stale_prune_task, reload_worker_task
+    global shared_http_client, stale_prune_task, hls_prune_task, reload_worker_task, catalog_refresh_task, operation_recovery_task
     os.makedirs("image", exist_ok=True)
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(HLS_ROOT_DIR, exist_ok=True)
+    PLAYBACK_STORE.initialize()
+    _initialize_folder_config()
+    OPERATION_STORE.initialize()
+    interrupted_operations = OPERATION_STORE.recover_interrupted()
+    _restore_catalog_snapshot(load_config())
+    _cleanup_orphan_hls_dirs()
     _load_or_create_token_cipher()
     _load_persisted_tokens()
     try:
@@ -2178,34 +2750,106 @@ async def lifespan(app: FastAPI):
     )
     TRANSCODE_CAPABILITIES.update(probe_transcode_capabilities())
     print(f"🎛️ Transcode capabilities: {TRANSCODE_CAPABILITIES}")
+    initial_reload_complete_event.clear()
     await request_reload(reason="startup", dedupe=True)
-    stale_prune_task = asyncio.create_task(periodic_stale_prune_loop())
+    operation_recovery_task = asyncio.create_task(_recover_operations_after_reload(interrupted_operations))
+    catalog_refresh_task = asyncio.create_task(periodic_catalog_refresh())
+    hls_prune_task = asyncio.create_task(periodic_hls_prune_loop())
     yield
+    active_operations = list(operation_tasks.values())
+    for task in active_operations:
+        task.cancel()
+    if active_operations:
+        await asyncio.gather(*active_operations, return_exceptions=True)
+    if operation_recovery_task is not None:
+        operation_recovery_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await operation_recovery_task
+        operation_recovery_task = None
+    if catalog_refresh_task is not None:
+        catalog_refresh_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await catalog_refresh_task
+        catalog_refresh_task = None
     if stale_prune_task is not None:
         stale_prune_task.cancel()
         with suppress(asyncio.CancelledError):
             await stale_prune_task
         stale_prune_task = None
+    if hls_prune_task is not None:
+        hls_prune_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await hls_prune_task
+        hls_prune_task = None
     if reload_worker_task is not None and not reload_worker_task.done():
         reload_worker_task.cancel()
         with suppress(asyncio.CancelledError):
             await reload_worker_task
         reload_worker_task = None
-    for session_id, info in list(hls_sessions.items()):
-        process = info.get("process")
-        if _process_alive(process):
-            _cleanup_process(process)
-        hls_sessions.pop(session_id, None)
-        shutil.rmtree(_hls_session_dir(session_id), ignore_errors=True)
+    for session_id in list(hls_sessions.keys()):
+        _remove_hls_session(session_id)
+    hls_session_locks.clear()
     if shared_http_client is not None:
         await shared_http_client.aclose()
         shared_http_client = None
 
 app = FastAPI(lifespan=lifespan)
+
+
+def _api_error(status, code, message, **details):
+    raise HTTPException(status_code=status, detail={"errorCode": code, "message": message, **details})
+
+
+@app.exception_handler(HTTPException)
+async def api_http_error(request, exc):
+    detail = exc.detail
+    code = detail.get('errorCode', detail.get('error_type', 'request_failed')) if isinstance(detail, dict) else 'request_failed'
+    message = detail.get('message', str(detail)) if isinstance(detail, dict) else str(detail)
+    return JSONResponse({"error": {"code": code, "message": message,
+                         "retryable": exc.status_code in {429, 502, 503, 504}},
+                         "detail": detail}, status_code=exc.status_code, headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def api_validation_error(request, exc):
+    return JSONResponse({"error": {"code": "invalid_request", "message": "请求字段不完整或格式不正确", "retryable": False},
+                         "detail": [{"loc": error['loc'], "type": error['type']} for error in exc.errors()]}, status_code=422)
+
+@app.middleware("http")
+async def management_auth(request: Request, call_next):
+    management = management_request(request.method, request.url.path) or (
+        request.method not in {'GET', 'HEAD', 'OPTIONS'}
+        and (request.url.path.startswith('/v1/config/') or request.url.path == '/v1/operations'))
+    if management:
+        if os.getenv('TIKPLAYER_READ_ONLY', '0') == '1' and request.url.path not in {'/v1/reload', '/v1/stream/prune_stale', '/v1/source/test-login', '/v1/source/dirs'}:
+            from fastapi.responses import JSONResponse
+            return JSONResponse({'detail': '灰度实例仅用于读取验证'}, status_code=403)
+    return await call_next(request)
+
+
+@app.get('/health/live')
+async def liveness():
+    return {'ok': True, 'version': APP_VERSION}
+
+
+@app.get('/health/ready')
+async def readiness():
+    return {'ok': shared_http_client is not None, 'catalog_entries': len(video_pool),
+            'degraded': any(v.get('status') == 'offline' for v in source_health.values())}
+
+
+@app.get('/v1/catalog/status')
+async def catalog_status():
+    return {'sources': source_health, 'roots': CATALOG_STORE.get_status(),
+            'entries': len(video_pool), 'playable_entries': len(_random_video_candidates()),
+            'read_mode': 'catalog' if CATALOG_READ_ENABLED else 'protected_checkpoint'}
+
 os.makedirs("image", exist_ok=True)
 app.mount("/image", StaticFiles(directory="image"), name="image")
 os.makedirs("static", exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
+if os.path.isdir('web/assets'):
+    app.mount('/assets', StaticFiles(directory='web/assets'), name='assets')
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -2218,9 +2862,11 @@ app.add_middleware(
 )
 
 @app.get("/")
+@app.get("/compat")
 async def read_index():
-    if os.path.exists("index.html"):
-        with open("index.html", "r", encoding="utf-8") as f:
+    entry = 'web/index.html' if os.path.exists('web/index.html') else 'index.html'
+    if os.path.exists(entry):
+        with open(entry, "r", encoding="utf-8") as f:
             return HTMLResponse(
                 content=f.read(),
                 headers={
@@ -2250,31 +2896,495 @@ async def get_offline():
     raise HTTPException(status_code=404)
 # --- Source Config API ---
 @app.get("/v1/sources")
-async def get_sources(): return load_config()
+async def get_sources():
+    return _source_dtos(load_config())
+
+
+def _source_dtos(sources):
+    allowed = {'name', 'driver', 'root_path', 'selected_paths', 'random_enabled', 'playback_canary_path'}
+    return [{k: v for k, v in src.items() if k in allowed} | {
+        'sourceKey': src['name'],
+        'url': _public_source_url(src.get('url', '')),
+        'credentials_saved': bool(src.get('username') or src.get('password')),
+        'health': source_health.get(src['name'], {'status': 'unknown'})
+    } for src in sources]
+
+
+def _public_source_url(value):
+    parts = urllib.parse.urlsplit(value)
+    host = parts.hostname or ''
+    if ':' in host:
+        host = '[' + host + ']'
+    if parts.port:
+        host += ':' + str(parts.port)
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, '', ''))
+
+
+def _config_store(kind):
+    if kind not in {'sources', 'folders'}:
+        _api_error(404, 'config_not_found', '配置不存在')
+    return JsonConfigStore(CONFIG_FILE if kind == 'sources' else FOLDER_CONFIG_FILE)
+
+
+def _expected_revision(request=None, body_revision=None):
+    value = body_revision or (request.headers.get('If-Match', '') if request else '')
+    return str(value).strip().strip('"')
+
+
+def _replace_config(kind, items, expected):
+    try:
+        return _config_store(kind).replace(items, expected)
+    except ConfigConflict as exc:
+        _api_error(428 if exc.code == 'revision_required' else 409, exc.code,
+                   '配置已变化，请重新读取并保留当前草稿' if exc.code == 'revision_conflict' else '保存配置需要修订号',
+                   currentRevision=exc.current_revision)
+    except ValueError:
+        _api_error(400, 'invalid_config', '配置必须是对象数组')
+
+
+def _validated_source_items(items, old_items):
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        _api_error(400, 'invalid_config', '来源配置必须是对象数组')
+    old_by_name = {item['name']: item for item in old_items}
+    normalized, names = [], set()
+    for raw in items:
+        try:
+            model = SourceModel(**raw)
+        except Exception:
+            _api_error(400, 'invalid_source', '来源名称、地址或字段格式不正确')
+        if not model.name.strip() or model.name in names:
+            _api_error(409, 'duplicate_source', '来源名称不能为空或重复')
+        names.add(model.name)
+        if raw.get('sourceKey', model.name) != model.name or model.existing_name not in {None, model.name}:
+            _api_error(400, 'source_rename_unsupported', '不能修改已有来源名称，请保留其历史和目标引用')
+        try:
+            address = urllib.parse.urlsplit(model.url)
+            valid = address.scheme in {'http', 'https'} and address.hostname and not any(
+                (address.username, address.password, address.query, address.fragment))
+            address.port
+        except ValueError:
+            valid = False
+        if not valid:
+            _api_error(400, 'invalid_source_url', '源地址须为不含账号、密码或查询令牌的 HTTP(S) 地址')
+        body = model.model_dump(exclude={'existing_name', 'use_saved_credentials', 'revision'})
+        old = old_by_name.get(model.name, {})
+        for key in ('username', 'password'):
+            body[key] = '' if raw.get('clearCredentials') is True else (body[key] or old.get(key, ''))
+        if body.get('playback_canary_path') is None:
+            body['playback_canary_path'] = old.get('playback_canary_path')
+        normalized.append(body)
+    return normalized
+
+
+@app.get('/v1/config/{kind}')
+async def get_config_snapshot(kind: str):
+    snapshot = _config_store(kind).read()
+    items = _source_dtos(_apply_env_overrides(copy.deepcopy(snapshot['items']))) if kind == 'sources' else _load_folders_config()
+    return {'revision': snapshot['revision'], 'items': items}
+
+
+@app.put('/v1/config/{kind}')
+async def replace_config_snapshot(kind: str, payload: dict):
+    store = _config_store(kind)
+    snapshot = store.read()
+    items = payload.get('items')
+    if kind == 'sources':
+        items = _validated_source_items(items, snapshot['items'])
+    else:
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+            _api_error(400, 'invalid_config', '收纳目标必须是对象数组')
+        items = [_normalize_folder_item(item) for item in items]
+        if len({item['id'] for item in items}) != len(items):
+            _api_error(409, 'duplicate_folder_id', '收纳目标标识不能重复')
+    saved = _replace_config(kind, items, payload.get('revision'))
+    if kind == 'sources':
+        await request_reload(reason='source_saved', dedupe=True)
+    return {'revision': saved['revision'], 'items': _source_dtos(saved['items']) if kind == 'sources' else saved['items']}
+
+
+@app.get('/v1/build')
+async def get_build():
+    return {'version': APP_VERSION, 'apiVersion': 2, 'buildId': BUILD_ID}
+
+
+@app.get('/v1/capabilities')
+async def get_capabilities():
+    sources = load_config()
+    readonly = os.getenv('TIKPLAYER_READ_ONLY', '0') == '1'
+    def capabilities(item):
+        result = source_capabilities(item)
+        if readonly:
+            result.update(move=False, rename=False, delete=False, mkdir=False)
+        return result
+    return {'configRevision': _config_revision(sources), 'sources': [
+        {'sourceKey': item['name'], 'name': item['name'], 'capabilities': capabilities(item)} for item in sources],
+        'operations': {'persistent': True, 'query': True, 'automaticUnknownRetry': False,
+                       'supportedKinds': ['move', 'delete'], 'moveRequiresVerifiedNoReplace': False,
+                       'identityEvidence': 'size-and-three-32KiB-content-ranges'},
+        'readOnly': readonly}
+
+
+def _trusted_move_mappings(sources, revision):
+    return TrustedMoveMappings(os.getenv('TIKPLAYER_MOVE_MAPPINGS', os.path.join(DATA_DIR, 'move_mappings.json')), sources, revision)
+
+
+def _prepare_operation(request, sources, revision):
+    prepared = prepare_operation(request, sources, revision)
+    if request['kind'] == 'move' and prepared['reasonCode'] not in {'configuration_changed', 'source_not_found', 'webdav_move_unsupported'}:
+        try:
+            openlist_move.validate_connections(request, sources)
+            prepared.update(allowed=True, reasonCode='', message='支持 OpenList 原生禁止覆盖移动')
+        except MoveUnavailable as exc:
+            prepared.update(allowed=False, reasonCode=exc.code, message=str(exc))
+    if os.getenv('TIKPLAYER_READ_ONLY', '0') == '1':
+        prepared.update(allowed=False, reasonCode='read_only_instance', message='当前实例仅允许读取')
+    return prepared
+
+
+def _operation_request(payload, require_id=False):
+    sources = load_config()
+    revision = _config_revision(sources)
+    try:
+        request = normalize_request(payload, revision, require_id=require_id)
+    except PolicyError as exc:
+        _api_error(400, exc.code, str(exc))
+    return request, sources, revision
+
+
+@app.post('/v1/operations/prepare')
+async def prepare_media_operation(payload: dict):
+    request, sources, revision = _operation_request(payload)
+    prepared = _prepare_operation(request, sources, revision)
+    if prepared['allowed'] and request['kind'] == 'move':
+        try:
+            async with httpx.AsyncClient() as client:
+                await openlist_move.prepare(client, request, sources, alist_instances)
+        except MoveUnavailable as exc:
+            prepared.update(allowed=False, reasonCode=exc.code, message=str(exc))
+    if prepared['allowed'] and request['kind'] == 'delete':
+        instance = alist_instances.get(request['origin']['sourceKey'])
+        if not instance:
+            prepared.update(allowed=False, reasonCode='source_not_ready', message='来源尚未准备好')
+        else:
+            details, error = await _operation_file_details(instance, request['origin']['path'])
+            if error or not details or details.get('is_dir') is not False:
+                prepared.update(allowed=False, reasonCode='directory_delete_not_supported' if details and details.get('is_dir') is True else 'origin_type_unverified',
+                    message='此任务只支持删除文件；目录请使用空目录删除入口' if details and details.get('is_dir') is True else '无法确认源项目是文件，未允许删除')
+    return prepared
+
+
+async def _refresh_operation_directories(record, instances=None):
+    """Invalidate OpenList directory caches after a direct upstream MOVE.
+
+    Cache errors are metadata lag, never a reason to repeat a physical move.
+    """
+    instances = alist_instances if instances is None else instances
+    pairs = {(record['origin']['sourceKey'], os.path.dirname(record['origin']['path']) or '/'),
+             (record['destination']['sourceKey'], record['destination']['directory'])}
+    errors = []
+    client = shared_http_client
+    owned = client is None
+    if owned:
+        client = httpx.AsyncClient()
+    try:
+        for source_key, path in sorted(pairs):
+            instance = instances.get(source_key)
+            if not instance:
+                errors.append({'sourceKey': source_key, 'pathHash': _path_hash(path), 'errorCode': 'source_not_ready'})
+                continue
+            try:
+                _, error = await AlistHelper.list_files_with_error(client, instance['url'], instance.get('token', ''), path, refresh=True)
+                if error is not None:
+                    errors.append({'sourceKey': source_key, 'pathHash': _path_hash(path), 'errorCode': 'cache_refresh_failed'})
+            except Exception as exc:
+                errors.append({'sourceKey': source_key, 'pathHash': _path_hash(path), 'errorCode': type(exc).__name__})
+    finally:
+        if owned:
+            await client.aclose()
+    return {'cacheRefreshPending': bool(errors), 'cacheRefreshErrors': errors}
+
+
+async def _finish_confirmed_move(record, instances=None):
+    try:
+        metadata = await _refresh_operation_directories(record, instances=instances)
+    except Exception as exc:
+        metadata = {'cacheRefreshPending': True, 'cacheRefreshErrors': [{'errorCode': type(exc).__name__}]}
+    instance = (alist_instances if instances is None else instances).get(record['origin']['sourceKey'])
+    try:
+        if instance:
+            _evict_media_by_backend_path(instance['url'].rstrip('/').replace('/dav', ''), record['origin']['path'])
+    except Exception:
+        metadata['indexUpdatePending'] = True
+    try:
+        await request_reload(reason='verified_move', dedupe=True)
+    except Exception:
+        metadata['reloadPending'] = True
+    return metadata
+
+
+async def _reconcile_operation(record):
+    if not record or record['status'] not in {'unknown', 'pending'}:
+        return record
+    sources = load_config()
+    if record['configRevision'] != _config_revision(sources):
+        return OPERATION_STORE.update(record['operationId'], 'unknown', error_code='configuration_changed',
+            message='来源配置已变化，保留原操作待人工核验', verification=record['verification'], upstream_ref=record.get('upstreamRef'))
+    if record['kind'] == 'move' and record['verification'].get('adapter') == 'openlist-native-v1':
+        try:
+            async with httpx.AsyncClient() as client:
+                context = await openlist_move.context(client, record, sources, alist_instances)
+                result = await openlist_move.verify(client, record, context)
+            if result['status'] == 'confirmed':
+                result.setdefault('verification', {}).update(await _finish_confirmed_move(record))
+            return OPERATION_STORE.update(record['operationId'], result['status'], error_code=result.get('errorCode', ''),
+                message=result['message'], verification={**record['verification'], **result.get('verification', {})},
+                upstream_ref=record.get('upstreamRef'))
+        except Exception:
+            return OPERATION_STORE.update(record['operationId'], 'unknown', error_code='verification_unavailable',
+                message='核验暂不可用；不会重发移动', verification=record['verification'], upstream_ref=record.get('upstreamRef'))
+    if record['kind'] == 'move':
+        try:
+            mapping = _trusted_move_mappings(sources, record['configRevision']).resolve(record)
+            async with httpx.AsyncClient() as client:
+                await verify_live_mapping(client, record, mapping, sources, instances=alist_instances)
+                result = await verify_move(client, record, mapping, record['verification'].get('originFingerprint'))
+            if result['status'] == 'confirmed':
+                result.setdefault('verification', {}).update(await _finish_confirmed_move(record))
+            return OPERATION_STORE.update(record['operationId'], result['status'], error_code=result.get('errorCode', ''),
+                message=result['message'], verification={**record['verification'], **result.get('verification', {})})
+        except MoveUnavailable as exc:
+            return OPERATION_STORE.update(record['operationId'], 'unknown', error_code=exc.code,
+                message='实时映射核验未通过，保留原操作待核验；不会重发移动', verification=record['verification'])
+        except Exception:
+            return OPERATION_STORE.update(record['operationId'], 'unknown', error_code='verification_unavailable',
+                message='核验暂不可用；不会自动重发移动', verification=record['verification'])
+    if record['kind'] != 'delete' or not record['verification'].get('originExisted'):
+        return record
+    instance = alist_instances.get(record['origin']['sourceKey'])
+    if not instance:
+        return record
+    exists, error = await _probe_media_exists(instance, record['origin']['path'])
+    if not error and exists is False:
+        _evict_media_by_backend_path(instance['url'].rstrip('/').replace('/dav', ''), record['origin']['path'])
+        return OPERATION_STORE.update(record['operationId'], 'confirmed', message='已核验文件不存在，删除完成',
+            verification={**record['verification'], 'originExists': False})
+    return OPERATION_STORE.update(record['operationId'], record['status'],
+        error_code='verification_unavailable' if error else 'awaiting_verification',
+        message='结果尚未确认；仅核验，不会重发删除请求', verification=record['verification'])
+
+
+async def _recover_operations_after_reload(records):
+    try:
+        await asyncio.wait_for(initial_reload_complete_event.wait(), timeout=180)
+        for record in records:
+            try:
+                current = await _reconcile_operation(record)
+                if current['status'] == 'pending' and (current['kind'] == 'delete' or current['verification'].get('adapter') == 'openlist-native-v1'):
+                    _start_operation_watch(record['operationId'])
+            except Exception as exc:
+                print('Operation recovery deferred:', type(exc).__name__)
+    except asyncio.TimeoutError:
+        pass  # Records remain durable and queryable; no write is retried.
+
+
+@app.post('/v1/operations')
+async def submit_media_operation(payload: dict):
+    request, sources, revision = _operation_request(payload, require_id=True)
+    if not payload.get('configRevision'):
+        _api_error(428, 'revision_required', '提交操作需要当前来源配置修订号')
+    OPERATION_STORE.initialize()
+    try:
+        record, created = OPERATION_STORE.create(request)
+    except OperationConflict as exc:
+        _api_error(409, exc.code, str(exc))
+    except (ValueError, TypeError):
+        _api_error(400, 'invalid_operation_id', '操作标识必须为8到128位字母、数字、下划线或连字符')
+    if not created:
+        if record['status'] in {'pending', 'unknown'} and record['operationId'] not in operation_tasks:
+            _start_operation_watch(record['operationId'])
+        return await _operation_submission_feedback(record['operationId'])
+    prepared = _prepare_operation(request, sources, revision)
+    if not prepared['allowed']:
+        return OPERATION_STORE.update(record['operationId'], 'failed', error_code=prepared['reasonCode'], message=prepared['message'])
+    task = asyncio.create_task(_execute_media_operation(record))
+    _track_operation_task(record['operationId'], task)
+    return await _operation_submission_feedback(record['operationId'])
+
+
+async def _execute_media_operation(record):
+    async with operation_semaphore:
+        identifier = record['operationId']
+        if not OPERATION_STORE.claim(identifier):
+            return
+        try:
+            sources = load_config()
+            revision = _config_revision(sources)
+            prepared = _prepare_operation(record, sources, revision)
+            if not prepared['allowed']:
+                OPERATION_STORE.update(identifier, 'failed', error_code=prepared['reasonCode'], message=prepared['message'])
+                return
+            instance = alist_instances.get(record['origin']['sourceKey'])
+            if not instance:
+                OPERATION_STORE.update(identifier, 'failed', error_code='source_not_ready', message='来源尚未准备好，未提交操作')
+                return
+            exists, error = await _probe_media_exists(instance, record['origin']['path'])
+            if error or exists is not True:
+                OPERATION_STORE.update(identifier, 'failed', error_code='origin_unavailable', message='无法确认源文件存在，未提交操作')
+                return
+            if record['kind'] == 'delete':
+                details, type_error = await _operation_file_details(instance, record['origin']['path'])
+                if type_error or not details or details.get('is_dir') is not False:
+                    OPERATION_STORE.update(identifier, 'failed', error_code='directory_delete_not_supported' if details and details.get('is_dir') is True else 'origin_type_unverified',
+                        message='此任务只允许删除已确认的文件；目录或未知类型均未提交删除')
+                    return
+            OPERATION_STORE.update(identifier, 'submitting', verification={'originExisted': True}, message='正在提交操作')
+            if record['kind'] == 'move':
+                async with httpx.AsyncClient() as client:
+                    context = await openlist_move.prepare(client, record, sources, alist_instances)
+                    async def persist(verification, upstream_ref=None):
+                        if _config_revision(load_config()) != revision:
+                            raise PolicyError('configuration_changed')
+                        OPERATION_STORE.update(identifier, 'submitting', verification=verification,
+                            upstream_ref=upstream_ref, message='正在提交 OpenList 移动')
+                    result = await openlist_move.dispatch(client, record, context, persist)
+                current = OPERATION_STORE.get(identifier)
+                OPERATION_STORE.update(identifier, result['status'], error_code=result.get('errorCode', ''),
+                    message=result['message'], verification={**current['verification'], **result.get('verification', {})},
+                    upstream_ref=result.get('upstreamRef', current.get('upstreamRef')))
+            else:
+                if _config_revision(load_config()) != revision:
+                    raise PolicyError('configuration_changed')
+                result = await _execute_delete_video({'source': record['origin']['sourceKey'], 'path': record['origin']['path']})
+                OPERATION_STORE.update(identifier, 'confirmed' if result.get('status') == 'confirmed' else 'pending',
+                    message=result.get('message', '等待核验'), verification={'originExisted': True})
+        except BaseException as exc:
+            current = OPERATION_STORE.get(identifier)
+            refused_before_dispatch = isinstance(exc, PolicyError)
+            OPERATION_STORE.update(identifier, 'failed' if refused_before_dispatch else 'unknown',
+                error_code=exc.code if refused_before_dispatch else 'upstream_result_unknown',
+                message=str(exc) if refused_before_dispatch else '提交结果未知，请查询核验；不会自动重发请求',
+                verification=current.get('verification', {}), upstream_ref=current.get('upstreamRef'))
+            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
+
+    current = OPERATION_STORE.get(identifier)
+    if current and current['status'] == 'pending':
+        _start_operation_watch(identifier)
+
+
+def _track_operation_task(identifier, task):
+    operation_tasks[identifier] = task
+    def forget(finished):
+        if operation_tasks.get(identifier) is finished:
+            operation_tasks.pop(identifier, None)
+    task.add_done_callback(forget)
+    return task
+
+
+def _start_operation_watch(identifier):
+    return _track_operation_task(identifier, asyncio.create_task(_watch_operation(identifier)))
+
+
+async def _operation_submission_feedback(identifier):
+    # Shield durable execution from the request's timeout or disconnected client.
+    deadline = time.monotonic() + 1.2
+    while True:
+        record = OPERATION_STORE.get(identifier)
+        task = operation_tasks.get(identifier)
+        remaining = deadline - time.monotonic()
+        if record['status'] in {'confirmed', 'failed'} or task is None or remaining <= 0:
+            return record
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        except asyncio.TimeoutError:
+            return OPERATION_STORE.get(identifier)
+        except Exception:
+            return OPERATION_STORE.get(identifier)
+        # Execution can hand off to a watcher while retaining the same intent.
+        if operation_tasks.get(identifier) is task:
+            return OPERATION_STORE.get(identifier)
+
+
+async def _watch_operation(identifier):
+    started = time.monotonic()
+    while True:
+        record = OPERATION_STORE.get(identifier)
+        if not record or record['status'] not in {'pending', 'unknown'}:
+            return
+        current = await _reconcile_operation(record)
+        # Unknown results remain available for explicit read-only reconciliation.
+        if not current or current['status'] != 'pending':
+            return
+        await asyncio.sleep(2 if time.monotonic() - started < 60 else 10)
+
+
+async def _watch_native_move(identifier):
+    # Compatibility for callers recovering older native operations.
+    await _watch_operation(identifier)
+
+
+@app.get('/v1/operations')
+async def list_media_operations(limit: int = 50):
+    OPERATION_STORE.initialize()
+    return {'items': OPERATION_STORE.list(limit)}
+
+
+@app.get('/v1/operations/{operation_id}')
+async def get_media_operation(operation_id: str):
+    OPERATION_STORE.initialize()
+    record = OPERATION_STORE.get(operation_id)
+    if record is None:
+        _api_error(404, 'operation_not_found', '操作不存在')
+    return await _reconcile_operation(record)
+
 
 @app.post("/v1/sources")
-async def add_source(source: SourceModel):
-    current = load_config()
-    # 检查是否存在，存在则更新，不存在则添加
-    existing = next((i for i, s in enumerate(current) if s['name'] == source.name), None)
+async def add_source(source: SourceModel, request: Request = None):
+    address = urllib.parse.urlsplit(source.url)
+    if address.scheme not in {'http', 'https'} or not address.hostname or address.username or address.password or address.query or address.fragment:
+        raise HTTPException(status_code=400, detail='源地址须为不含账号、密码或查询令牌的 HTTP(S) 地址')
+    snapshot = JsonConfigStore(CONFIG_FILE).read()
+    current = snapshot['items']
+    existing_name = source.existing_name or source.name
+    existing = next((i for i, item in enumerate(current) if item['name'] == existing_name), None)
+    body = source.model_dump(exclude={'existing_name', 'use_saved_credentials', 'revision'})
     if existing is not None:
-        current[existing] = source.dict()
+        old = current[existing]
+        if source.name != old['name']:
+            raise HTTPException(status_code=400, detail='为保留历史和目录引用，此次升级暂不支持修改源名称')
+        body['username'] = body.get('username') or old.get('username', '')
+        body['password'] = body.get('password') or old.get('password', '')
+        if body.get('playback_canary_path') is None:
+            body['playback_canary_path'] = old.get('playback_canary_path')
+        if any(item['name'] == source.name for i, item in enumerate(current) if i != existing):
+            raise HTTPException(status_code=409, detail='源名称已存在')
+        current[existing] = body
     else:
-        current.append(source.dict())
-    save_config(current)
-    asyncio.create_task(request_reload(reason="source_saved", dedupe=True))
-    return {"status": "success", "message": "已保存并自动刷新"}
+        current.append(body)
+    _replace_config('sources', current, _expected_revision(request, source.revision))
+    await request_reload(reason='source_saved', dedupe=True)
+    return {'status': 'success', 'message': '已保存并自动刷新'}
+
+
+def _source_auth_credentials(payload):
+    if payload.use_saved_credentials:
+        src = next((item for item in load_config() if item['name'] == payload.name), None)
+        if not src or src['url'] != payload.url or _normalize_source_driver_value(src.get('driver')) != _normalize_source_driver_value(payload.driver):
+            raise HTTPException(status_code=400, detail='已保存源与请求不匹配')
+        return payload.username or src.get('username', ''), payload.password or src.get('password', '')
+    return payload.username, payload.password
 
 
 @app.post("/v1/source/test-login")
 async def test_source_login(payload: SourceAuthModel):
+    username, password = _source_auth_credentials(payload)
     async with httpx.AsyncClient() as client:
         if _normalize_source_driver_value(payload.driver) == "webdav":
-            ok, login_err, _ = await WebDavHelper.test_auth(client, payload.url, payload.username, payload.password)
+            ok, login_err, _ = await WebDavHelper.test_auth(client, payload.url, username, password)
             if not ok:
                 raise HTTPException(status_code=400, detail=login_err or "WebDAV login failed")
         else:
-            token, login_err = await get_source_token(client, payload.url, payload.username, payload.password, force_refresh=True)
+            token, login_err = await get_source_token(client, payload.url, username, password, force_refresh=True)
             if not token:
                 raise HTTPException(status_code=400, detail=login_err or "Login failed")
     return {"status": "success"}
@@ -2282,8 +3392,7 @@ async def test_source_login(payload: SourceAuthModel):
 
 @app.post("/v1/source/dirs")
 async def browse_source_dirs(payload: SourceDirsModel):
-    username = payload.username or ""
-    password = payload.password or ""
+    username, password = _source_auth_credentials(payload)
     async with httpx.AsyncClient() as client:
         if _normalize_source_driver_value(payload.driver) == "webdav":
             files, err, _ = await WebDavHelper.list_files_with_error(client, payload.url, username, password, payload.path or "/")
@@ -2370,6 +3479,7 @@ async def get_stream_health(window_sec: int = 600):
     payload = _stream_health_snapshot(window_sec)
     snap = await get_reload_state_snapshot()
     payload.update({
+        "app_ready": _app_ready_from_reload_snapshot(snap),
         "is_refreshing": bool(snap.get("is_refreshing", False)),
         "reload_queue_size": int(snap.get("queue_size", 0)),
         "reload_progress_percent": float(snap.get("progress_percent", 0.0)),
@@ -2378,6 +3488,8 @@ async def get_stream_health(window_sec: int = 600):
         "video_pool_size": len(video_pool),
         "stream_events_cached": len(stream_events),
     })
+    payload.update(_hls_health_snapshot())
+    payload.update(_playback_profile_health_snapshot())
     return payload
 
 
@@ -2387,65 +3499,73 @@ def _canary_path_for_source(source: str) -> str:
     explicit = str(conf.get("playback_canary_path") or conf.get("canary_path") or "").strip()
     if explicit:
         return _normalize_media_path(explicit)
-
+    # Sample identity is persisted separately from credentials.
+    filename = os.path.join(DATA_DIR, "canaries.json")
+    try:
+        with open(filename, encoding="utf-8") as stream:
+            samples = json.load(stream)
+    except FileNotFoundError:
+        samples = {}
+    except (ValueError, OSError):
+        return ""
+    if samples.get(source):
+        return str(samples[source])
     for media in video_pool:
-        if str(media.get("source") or "") == source and str(media.get("path") or ""):
-            return _normalize_media_path(str(media.get("path")))
-
-    root_path = str(conf.get("root_path") or "").strip()
-    if root_path:
-        return _normalize_media_path(root_path)
-    return "/"
+        if str(media.get("source") or "") == source and media.get("path"):
+            samples[source] = str(media["path"])
+            os.makedirs(DATA_DIR, exist_ok=True)
+            temporary = filename + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as stream:
+                json.dump(samples, stream, ensure_ascii=False)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, filename)
+            return str(media["path"])
+    return ""
 
 
 @app.get("/v1/playback/canary")
 async def playback_canary():
-    results = []
     if shared_http_client is None:
-        return {
-            "ok": False,
-            "error_type": "upstream_unavailable",
-            "message": "HTTP client not initialized",
-            "sources": [],
-        }
-
-    for source in sorted(alist_instances.keys()):
+        return {"ok": False, "error_type": "upstream_unavailable", "sources": []}
+    names = {src["name"] for src in load_config()}
+    async def probe(source):
         path = _canary_path_for_source(source)
-        resolved = await resolve_media_playback(source, path, evict_on_not_found=False)
-        item = {
-            "source": source,
-            "driver": _source_driver(source),
-            "path_hash": _path_hash(path),
-            "resolve_status": resolved.status,
-            "mode": resolved.mode,
-            "error_type": resolved.error_type,
-            "message": resolved.message[:240],
-            "probe_status": None,
-            "range_ok": False,
-        }
-
-        if resolved.status == "ok":
-            headers = dict(resolved.headers or {})
-            headers["Range"] = "bytes=0-0"
-            try:
-                resp = await shared_http_client.get(
-                    resolved.url,
-                    headers=headers,
-                    follow_redirects=True,
-                    timeout=12.0,
-                )
-                item["probe_status"] = resp.status_code
-                item["range_ok"] = resp.status_code in (200, 206)
-            except httpx.HTTPError as e:
-                item["error_type"] = "upstream_unavailable"
-                item["message"] = str(e)[:240]
-
-        results.append(item)
-
-    return {
-        "ok": bool(results) and all(bool(item.get("range_ok")) for item in results),
-        "sources": results,
-    }
+        item = {"source": source, "driver": _source_driver(source),
+                "path_hash": _path_hash(path) if path else "", "range_ok": False,
+                "resolve_status": "unknown", "error_type": "", "probe_status": None}
+        if not path:
+            item["error_type"] = "sample_not_configured"
+            return item
+        context = PROBE_CONTEXT.set(True)
+        try:
+            resolved = await asyncio.wait_for(resolve_media_playback(source, path, evict_on_not_found=False), 20)
+            item["resolve_status"] = resolved.status
+            item["error_type"] = resolved.error_type
+            if resolved.status == "ok":
+                headers = dict(resolved.headers or {})
+                headers["Range"] = "bytes=0-0"
+                async with shared_http_client.stream("GET", resolved.url, headers=headers,
+                        auth=resolved.auth, follow_redirects=True, timeout=12.0) as resp:
+                    item["probe_status"] = resp.status_code
+                    header_ok = bool(re.fullmatch(r"bytes 0-0/[1-9][0-9]*", resp.headers.get("content-range", "")))
+                    content = b""
+                    if resp.status_code == 206 and header_ok:
+                        async for chunk in resp.aiter_bytes():
+                            content += chunk[:2]
+                            if content:
+                                break
+                    item["range_ok"] = resp.status_code == 206 and header_ok and len(content) == 1
+                    if not item["range_ok"]:
+                        item["error_type"] = "range_invalid"
+        except Exception as exc:
+            item["error_type"] = type(exc).__name__
+        finally:
+            PROBE_CONTEXT.reset(context)
+        item["resolve_status"] = "ok" if item["range_ok"] else item["resolve_status"]
+        probe_results[source] = {**item, "checked_at": int(time.time())}
+        return item
+    results = await asyncio.gather(*(probe(name) for name in sorted(names)))
+    return {"ok": bool(results) and all(item["range_ok"] for item in results), "sources": results}
 
 
 @app.post("/v1/stream/prune_stale")
@@ -2455,10 +3575,10 @@ async def prune_stale_stream_entries(sample_size: int = 120):
 
 
 @app.delete("/v1/sources/{name}")
-async def remove_source(name: str):
-    current = load_config()
+async def remove_source(name: str, request: Request = None):
+    current = JsonConfigStore(CONFIG_FILE).read()['items']
     current = [s for s in current if s['name'] != name]
-    save_config(current)
+    _replace_config('sources', current, _expected_revision(request))
     asyncio.create_task(request_reload(reason="source_deleted", dedupe=True))
     return {"status": "success", "message": "已删除并自动刷新"}
 
@@ -2469,26 +3589,23 @@ async def get_folders():
 
 
 @app.post("/v1/folders")
-async def save_folders(folders: List[dict]):
-    try:
-        normalized = [_normalize_folder_item(item if isinstance(item, dict) else {}) for item in folders]
-        _save_folders_config(normalized)
-        return {"status": "success", "count": len(normalized)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def save_folders(folders: List[dict], request: Request = None):
+    normalized = [_normalize_folder_item(item) for item in folders]
+    saved = _replace_config('folders', normalized, _expected_revision(request))
+    return {"status": "success", "count": len(normalized), "revision": saved['revision']}
 
 
 @app.post("/v1/folders/item")
-async def create_folder_item(payload: FolderConfigModel):
+async def create_folder_item(payload: FolderConfigModel, request: Request = None):
     folders = _load_folders_config()
     item = _normalize_folder_item(payload.dict())
     folders.append(item)
-    _save_folders_config(folders)
-    return {"status": "success", "item": item}
+    saved = _replace_config('folders', folders, _expected_revision(request))
+    return {"status": "success", "item": item, "revision": saved['revision']}
 
 
 @app.put("/v1/folders/{folder_id}")
-async def update_folder_item(folder_id: str, payload: FolderConfigModel):
+async def update_folder_item(folder_id: str, payload: FolderConfigModel, request: Request = None):
     folders = _load_folders_config()
     idx = next((i for i, f in enumerate(folders) if f.get("id") == folder_id), -1)
     if idx < 0:
@@ -2496,18 +3613,18 @@ async def update_folder_item(folder_id: str, payload: FolderConfigModel):
     body = payload.dict()
     body["id"] = folder_id
     folders[idx] = _normalize_folder_item(body)
-    _save_folders_config(folders)
-    return {"status": "success", "item": folders[idx]}
+    saved = _replace_config('folders', folders, _expected_revision(request))
+    return {"status": "success", "item": folders[idx], "revision": saved['revision']}
 
 
 @app.delete("/v1/folders/{folder_id}")
-async def delete_folder_item(folder_id: str):
+async def delete_folder_item(folder_id: str, request: Request = None):
     folders = _load_folders_config()
     new_folders = [f for f in folders if f.get("id") != folder_id]
     if len(new_folders) == len(folders):
         raise HTTPException(status_code=404, detail="folder config not found")
-    _save_folders_config(new_folders)
-    return {"status": "success", "message": "配置已删除"}
+    saved = _replace_config('folders', new_folders, _expected_revision(request))
+    return {"status": "success", "message": "配置已删除", "revision": saved['revision']}
 
 
 @app.delete("/v1/folders-target")
@@ -2555,11 +3672,27 @@ async def delete_folder_target(payload: FolderTargetDeleteModel):
 
     return {"status": "success", "message": "真实目录已删除"}
 
+def _safe_playback_debug_path(path: str) -> str:
+    return _path_hash(path or "/")
+
+
 @app.post("/v1/playback-debug")
 async def playback_debug(payload: PlaybackDebugEventModel):
+    if payload.phase == "start":
+        route_starts = playback_debug_counters.get("route_starts")
+        if not isinstance(route_starts, dict):
+            route_starts = {}
+            playback_debug_counters["route_starts"] = route_starts
+        route = payload.mode if payload.mode in {"direct","hls","transcode"} else "unknown"
+        route_starts[route] = int(route_starts.get(route, 0)) + 1
+    if str(payload.detail or "") == "no_video_frames":
+        playback_debug_counters["no_frame_fallbacks"] = int(playback_debug_counters.get("no_frame_fallbacks", 0)) + 1
+    def tag(value):
+        return value if re.fullmatch(r"[a-zA-Z0-9_.:-]{0,72}", value) else "other"
     print(
-        f"📱 PlaybackDebug attempt={payload.attempt_id} phase={payload.phase} "
-        f"mode={payload.mode} source={payload.source} path={payload.raw_path} detail={payload.detail}"
+        f"📱 PlaybackDebug selection={tag(payload.selection)} elapsed_ms={payload.elapsed_ms} "
+        f"attempt={payload.attempt_id} phase={tag(payload.phase)} mode={tag(payload.mode)} "
+        f"path_hash={_safe_playback_debug_path(payload.raw_path)} detail={tag(payload.detail)}"
     )
     return {"status": "ok"}
 
@@ -2574,12 +3707,101 @@ async def get_transcode_capabilities():
         "capabilities": TRANSCODE_CAPABILITIES,
     }
 
+
+@app.get("/v1/playback/profile")
+async def get_playback_profile(source: str, path: str):
+    try:
+        profile = await _get_media_profile(source, path)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail={
+            "error_type": "profile_probe_failed",
+            "message": str(exc)[:240],
+        })
+    if not profile.get("has_video"):
+        raise HTTPException(status_code=422, detail={
+            "error_type": "no_video_stream",
+            "message": "The selected file has no video stream",
+        })
+    meta = await _head_resolved_media(await resolve_media_playback(source, path, evict_on_not_found=False))
+    return {
+        "direct_safe": bool(profile.get("direct_safe")),
+        "preferred_route": str(profile.get("preferred_route") or "hls"),
+        "reason": str(profile.get("reason") or "unknown"),
+        "video_codec": str(profile.get("video_codec") or ""),
+        "audio_codec": str(profile.get("audio_codec") or ""),
+        "duration_seconds": float(profile.get("duration_seconds") or 0),
+        "width": int(profile.get("width") or 0),
+        "height": int(profile.get("height") or 0),
+        "video_profile": str(profile.get("video_profile") or ""),
+        "video_level": int(profile.get("video_level") or 0),
+        "audio_tracks": profile.get("audio_tracks") or [],
+        "subtitle_tracks": profile.get("subtitle_tracks") or [],
+        "range_supported": "bytes" in str(meta.get("accept-ranges") or "").lower(),
+    }
+
+
+@app.post("/v1/playback/sessions")
+async def create_playback_session(payload: PlaybackSessionCreateModel):
+    """Open one authoritative playback session for a selected media item."""
+    resolved = await resolve_media_playback(payload.source, payload.path, evict_on_not_found=False)
+    _raise_for_resolve_result(resolved)
+    profile = await _get_media_profile(payload.source, payload.path, resolved=resolved)
+    if not profile.get("has_video"):
+        raise HTTPException(status_code=422, detail={"error_type": "no_video_stream"})
+    meta = await _head_resolved_media(resolved)
+    range_supported = "bytes" in str(meta.get("accept-ranges") or "").lower()
+    decision = choose_route(profile, range_supported)
+    record = PLAYBACK_STORE.create_session(
+        payload.source,
+        _normalize_media_path(payload.path),
+        decision.route,
+        resume=str(payload.mode).lower() == "library",
+    )
+    encoded_source = urllib.parse.quote(payload.source, safe="")
+    encoded_path = urllib.parse.quote(_normalize_media_path(payload.path), safe="")
+    return {
+        "session_id": record["id"],
+        "route": decision.route,
+        "reason": decision.reason,
+        "resume_position": record["resume_position"],
+        "duration_seconds": float(profile.get("duration_seconds") or 0),
+        "range_supported": range_supported,
+        "urls": {
+            "direct": f"/v1/stream?source={encoded_source}&path={encoded_path}",
+            "hls": f"/v1/hls/playlist?source={encoded_source}&path={encoded_path}",
+        },
+    }
+
+
+@app.put("/v1/playback/sessions/{session_id}/progress")
+async def update_playback_progress(session_id: str, payload: PlaybackProgressModel):
+    try:
+        PLAYBACK_STORE.save_progress(session_id, payload.position_seconds, payload.duration_seconds, payload.completed)
+    except KeyError:
+        raise HTTPException(status_code=404, detail={"error_type": "playback_session_not_found"})
+    return {"status": "ok"}
+
+
+@app.post("/v1/playback/sessions/{session_id}/commands")
+async def playback_command(session_id: str, payload: PlaybackCommandModel):
+    # Commands are intentionally explicit even when no server-side work is
+    # needed today; this keeps quality/audio/subtitle controls session-scoped.
+    if payload.command not in {"quality", "audio_track", "subtitle_track"}:
+        raise HTTPException(status_code=400, detail={"error_type": "unsupported_playback_command"})
+    return {"status": "accepted", "session_id": session_id, "command": payload.command}
+
+
+@app.delete("/v1/playback/sessions/{session_id}")
+async def close_playback_session(session_id: str):
+    PLAYBACK_STORE.close_session(session_id)
+    return {"status": "ok"}
+
 @app.get("/v1/get_video")
 async def get_random_video(request: Request):
     candidates = _random_video_candidates()
     if not candidates:
         asyncio.create_task(request_reload(reason="empty_pool", dedupe=True))
-        raise HTTPException(status_code=503, detail="Initializing")
+        raise HTTPException(status_code=503, detail="媒体源暂不可用，正在重试" if video_pool else "正在初始化媒体目录")
     media = random.choice(candidates)
     return build_media_response(request, media)
 
@@ -2592,27 +3814,18 @@ def build_media_response(request: Request, media: dict):
     transcode_url = f"/v1/transcode?source={encoded_source}&path={encoded_path}"
     hls_url = f"/v1/hls/playlist?source={encoded_source}&path={encoded_path}"
     download_url = f"/v1/download?source={encoded_source}&path={encoded_path}"
-    lower_path = media['path'].lower()
-    is_native = lower_path.endswith(NATIVE_FORMATS)
-    # Mobile-risky formats: often unstable as direct play in mobile browsers.
-    mobile_risky = lower_path.endswith((".ts", ".flv", ".wmv", ".m2ts"))
     return {
         "url": stream_url, "transcode_url": transcode_url, "hls_url": hls_url, "download_url": download_url,
-        "source": media['source'], "raw_path": media['path'], "img_url": media.get('thumb') or "/image/no_preview.png",
-        "type": media.get('type', 'video'), "recommend_transcode": not is_native,
-        "mobile_risky": mobile_risky,
+        "source": media['source'], "raw_path": media['path'], "img_url": media.get('thumb') or "",
+        "type": media.get('type', 'video'),
         "name": os.path.basename(media['path'])
     }
 
 
 def _evict_media_from_pool(source: str, path: str) -> None:
-    global video_pool
-    before = len(video_pool)
-    video_pool = [v for v in video_pool if not (v.get('source') == source and v.get('path') == path)]
-    after = len(video_pool)
-    if after != before:
-        stream_counters["evicted_stale"] = int(stream_counters.get("evicted_stale", 0)) + (before - after)
-        print(f"Evicted stale media from pool: source={source}, path={path}")
+    # Compatibility hook: transient playback failures schedule verification.
+    # They must never mutate the durable or visible media directory.
+    return None
 
 
 def _sources_with_consecutive_failures(limit: int = 3, window_sec: int = 600) -> set[str]:
@@ -2629,14 +3842,14 @@ def _sources_with_consecutive_failures(limit: int = 3, window_sec: int = 600) ->
 
 
 def _random_video_candidates() -> List[Dict[str, str]]:
-    blocked_sources = _sources_with_consecutive_failures()
+    blocked_sources = _sources_with_consecutive_failures() | {name for name, state in source_health.items() if state.get("status") == "offline"}
     if not blocked_sources:
         return list(video_pool)
     candidates = [
         media for media in video_pool
         if str(media.get("source") or "") not in blocked_sources
     ]
-    return candidates or list(video_pool)
+    return candidates
 
 
 def _source_clean_base_url(source: str) -> str:
@@ -2655,11 +3868,13 @@ def _evict_media_by_backend_path(clean_base_url: str, path: str) -> int:
         media_base = _source_clean_base_url(media_source)
         same_backend = (not clean_base_url) or (media_base == clean_base_url)
         if same_backend and media_path == target_path:
+            CATALOG_STORE.mark_explicit_delete(media_source, target_path)
             removed += 1
             continue
         kept.append(media)
     if removed:
         video_pool = kept
+        _save_directory_checkpoint(video_pool)
         stream_counters["evicted_stale"] = int(stream_counters.get("evicted_stale", 0)) + removed
         print(f"Evicted media by backend+path: base={clean_base_url}, path={target_path}, removed={removed}")
     return removed
@@ -2674,6 +3889,11 @@ def _is_path_in_any_random_scope(path: str) -> bool:
         for selected in _selected_paths_from_conf(conf):
             if _path_in_scope(target_path, selected):
                 return True
+    return False
+
+
+def _probe_hls_copy_compatible(*_args, **_kwargs) -> bool:
+    """Compatibility shim for old callers; 3.0 never publishes copy HLS."""
     return False
 
 
@@ -2760,7 +3980,11 @@ def _raise_for_resolve_result(result: PlaybackResolveResult) -> None:
         "source": result.source,
         "path_hash": _path_hash(result.path),
     }
-    raise HTTPException(status_code=status_map.get(result.status, 502), detail=detail)
+    raise HTTPException(
+        status_code=status_map.get(result.status, 502),
+        detail=detail,
+        headers={"X-Tikplayer-Error-Type": detail["error_type"]},
+    )
 
 
 MEDIA_FORWARD_HEADERS = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control"]
@@ -2775,12 +3999,25 @@ def _forward_media_headers(headers: httpx.Headers) -> Dict[str, str]:
     return forward
 
 
+async def _wait_for_initial_reload_if_needed(source: str, timeout_seconds: float = 180.0) -> bool:
+    if source in alist_instances:
+        return True
+    if initial_reload_complete_event.is_set():
+        return source in alist_instances
+    try:
+        await asyncio.wait_for(initial_reload_complete_event.wait(), timeout=max(0.1, timeout_seconds))
+    except asyncio.TimeoutError:
+        return False
+    return source in alist_instances
+
+
 async def resolve_media_playback(
     source: str,
     path: str,
     evict_on_not_found: bool = True,
 ) -> PlaybackResolveResult:
     probe_path = _normalize_media_path(path)
+    await _wait_for_initial_reload_if_needed(source)
     driver = _source_driver(source)
     if source not in alist_instances:
         return _resolve_failure_result(
@@ -2994,7 +4231,9 @@ def _action_response(operation: str, status: str, message: str, **kwargs):
 
 
 def _raise_if_readonly_source(source_name: str, operation: str, path: str = "") -> None:
-    if _source_driver(source_name) != "webdav":
+    # Direct WebDAV supports safe single-resource deletion. Other mutations
+    # remain disabled because their semantics differ across WebDAV servers.
+    if _source_driver(source_name) != "webdav" or operation == "delete":
         return
     raise HTTPException(
         status_code=400,
@@ -3006,6 +4245,34 @@ def _raise_if_readonly_source(source_name: str, operation: str, path: str = "") 
             path=path,
         ),
     )
+
+
+async def _operation_file_details(instance, path, client=None):
+    """Read type without relying on a download link or treating errors as files."""
+    client = client or shared_http_client
+    if client is None:
+        return None, 'http_client_not_ready'
+    conf = instance.get('conf', {})
+    path = safe_path(path)
+    parent, name = os.path.split(path.rstrip('/'))
+    if _normalize_source_driver_value(conf.get('driver')) == 'webdav':
+        items, error, _ = await WebDavHelper.list_files_with_error(client, instance['url'],
+            conf.get('username', ''), conf.get('password', ''), parent or '/')
+    else:
+        details, error = await AlistHelper.get_file_details_with_error(client, instance['url'], instance.get('token', ''), path)
+        if not error and details and isinstance(details.get('is_dir'), bool):
+            return details, None
+        if error and not _is_link_generation_error(error):
+            return None, error
+        items, error = await AlistHelper.list_files_with_error(client, instance['url'], instance.get('token', ''), parent or '/', refresh=True)
+    if error is not None:
+        return None, error or 'listing_failed'
+    matches = [item for item in items if item.get('name') == name]
+    if not matches:
+        return None, 'object not found'
+    if len(matches) != 1 or not isinstance(matches[0].get('is_dir'), bool):
+        return None, 'origin_type_unverified'
+    return matches[0], None
 
 
 async def _probe_media_exists(instance: dict, path: str) -> tuple[Optional[bool], Optional[str]]:
@@ -3047,6 +4314,11 @@ async def _probe_media_exists(instance: dict, path: str) -> tuple[Optional[bool]
         details, err = await AlistHelper.get_file_details_with_error(shared_http_client, clean_url, token, query_path)
 
     if err:
+        if _is_link_generation_error(err):
+            details, metadata_error = await _operation_file_details(instance, query_path)
+            if _is_object_not_found_error(metadata_error):
+                return False, None
+            return (bool(details), None) if metadata_error is None else (None, metadata_error)
         if _is_object_not_found_error(err):
             return False, None
         return None, err
@@ -3112,6 +4384,7 @@ async def stream_video(request: Request, source: str, path: str):
         raise HTTPException(status_code=503, detail="HTTP client not initialized")
 
     proxy_headers = dict(resolved.headers or {})
+    proxy_headers["Accept-Encoding"] = "identity"
     range_header = request.headers.get("range")
     if range_header:
         proxy_headers["Range"] = range_header
@@ -3158,19 +4431,23 @@ async def stream_video(request: Request, source: str, path: str):
 
         forward = _forward_media_headers(upstream.headers)
 
-        async def iter_upstream():
-            try:
-                async for chunk in upstream.aiter_bytes():
-                    yield chunk
-            finally:
-                await stream_cm.__aexit__(None, None, None)
+        async def release():
+            await stream_cm.__aexit__(None, None, None)
 
-        return StreamingResponse(iter_upstream(), status_code=upstream.status_code, headers=forward)
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"upstream stream proxy error: {e}")
+        async def iter_upstream():
+            # Preserve the original byte ranges even when a source ignores identity.
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+
+        if upstream.headers.get("content-encoding"):
+            forward["content-encoding"] = upstream.headers["content-encoding"]
+        return OwnedStream(iter_upstream(), release, status_code=upstream.status_code, headers=forward)
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="upstream stream proxy error")
 
 @app.api_route("/v1/transcode", methods=["GET", "HEAD"])
-async def transcode_video(request: Request, source: str, path: str):
+async def transcode_video(request: Request, source: str, path: str, budget_ms: int = 20000):
+    started = time.monotonic()
     resolved = await resolve_media_playback(source, path)
     _raise_for_resolve_result(resolved)
     if request.method.upper() == "HEAD":
@@ -3178,10 +4455,6 @@ async def transcode_video(request: Request, source: str, path: str):
             "content-type": "video/mp4",
             "cache-control": "no-store",
         })
-    acquired = transcode_semaphore._value > 0  # 检查是否有空位
-    if not acquired and transcode_semaphore._value <= 0:
-        raise HTTPException(status_code=503, detail="转码队列已满，请稍后重试")
-    await transcode_semaphore.acquire()
     input_url = resolved.url
     input_headers = resolved.headers
     if _source_driver(source) == "webdav":
@@ -3189,16 +4462,58 @@ async def transcode_video(request: Request, source: str, path: str):
         encoded_path = urllib.parse.quote(path)
         input_url = f"http://127.0.0.1:8000/v1/stream?source={encoded_source}&path={encoded_path}"
         input_headers = None
-    def guarded_generator():
+    global mp4_active
+    if mp4_active >= 3 or mp4_active + _hls_active_session_count() >= MAX_ENCODERS:
+        raise HTTPException(status_code=503, detail="转码队列已满，请稍后重试")
+    mp4_active += 1
+    budget = min(20, budget_ms/1000) - (time.monotonic()-started)
+    stream = ffmpeg_transcode_generator(input_url, input_headers, budget)
+    async def release():
+        global mp4_active
+        mp4_active -= 1
+        await _notify_hls_capacity_waiters()
+    startup = asyncio.create_task(anext(stream))
+    try:
+        while not startup.done():
+            if await request.is_disconnected():
+                raise ConnectionAbortedError()
+            await asyncio.wait({startup}, timeout=.2)
+        first = startup.result()
+    except BaseException as exc:
+        with anyio.CancelScope(shield=True):
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
+            try:
+                await stream.aclose()
+            finally:
+                await release()
+        if isinstance(exc, ConnectionAbortedError):
+            return Response(status_code=499)
+        if isinstance(exc, (TimeoutError, RuntimeError, OSError, StopAsyncIteration)):
+            raise HTTPException(status_code=503 if isinstance(exc, TimeoutError) else 502,
+                                detail="transcode unavailable") from exc
+        raise
+
+    async def chunks():
+        yield first
+        async for chunk in stream:
+            yield chunk
+
+    async def close_stream():
         try:
-            yield from ffmpeg_transcode_generator(input_url, headers=input_headers)
+            await stream.aclose()
         finally:
-            transcode_semaphore.release()
-    return StreamingResponse(guarded_generator(), media_type="video/mp4")
+            await release()
+    return OwnedStream(chunks(), close_stream, media_type="video/mp4", headers={"Cache-Control":"no-store"})
 
 
 @app.api_route("/v1/hls/playlist", methods=["GET", "HEAD"])
-async def hls_playlist(request: Request, source: str, path: str):
+async def hls_playlist(request: Request, source: str, path: str, variant: str = "default", budget_ms: int = 20000):
+    if variant not in {"default", "compat"}:
+        raise HTTPException(status_code=400, detail={
+            "error_type": "invalid_hls_variant",
+            "message": "Unsupported HLS variant",
+        })
     if request.method.upper() == "HEAD":
         resolved = await resolve_media_playback(source, path, evict_on_not_found=False)
         _raise_for_resolve_result(resolved)
@@ -3208,18 +4523,37 @@ async def hls_playlist(request: Request, source: str, path: str):
         })
 
     try:
-        session_id = await _ensure_hls_session(source, path)
+        session_id = await shared_start(source, path, variant, request, max(.1,min(20,budget_ms/1000)))
+    except ConnectionAbortedError:
+        return Response(status_code=499)
+    except TimeoutError:
+        raise HTTPException(status_code=503, detail={"error_type":"startup_timeout"})
+    except HlsCapacityError as e:
+        raise HTTPException(status_code=503, detail={
+            "error_type": "transcode_busy",
+            "message": str(e),
+        })
+    except HlsStorageError as e:
+        raise HTTPException(status_code=507, detail={
+            "error_type": "hls_storage_full",
+            "message": str(e),
+        })
     except RuntimeError as e:
-        raise HTTPException(status_code=502, detail=f"hls playlist generation failed: {e}")
+        raise HTTPException(status_code=502, detail={
+            "error_type": "hls_generation_failed",
+            "message": str(e),
+        })
 
     playlist_path = _hls_playlist_path(session_id)
     if not os.path.exists(playlist_path):
         raise HTTPException(status_code=503, detail="hls playlist not ready")
-    return FileResponse(
-        playlist_path,
-        media_type="application/vnd.apple.mpegurl",
-        headers={"Cache-Control": "no-cache"},
-    )
+    # Snapshot the atomically replaced playlist, including its actual length.
+    try:
+        with open(playlist_path, "rb") as playlist:
+            return Response(playlist.read(), media_type="application/vnd.apple.mpegurl",
+                            headers={"Cache-Control": "no-cache"})
+    except FileNotFoundError:
+        raise HTTPException(status_code=503, detail="hls playlist not ready")
 
 
 @app.get("/v1/hls/segment/{session}/{name}")
@@ -3229,6 +4563,7 @@ async def hls_segment(session: str, name: str):
     info = hls_sessions.get(session)
     if info:
         info["last_access"] = time.time()
+        info["consumer_seen"] = True
     segment_path = _hls_segment_path(session, name)
     if not os.path.exists(segment_path):
         raise HTTPException(status_code=404, detail="hls segment not found")
@@ -3255,16 +4590,23 @@ async def download_video(source: str, path: str):
 
 @app.post("/v1/delete_video")
 async def delete_video(payload: dict):
+    return await submit_media_operation({'kind': 'delete', 'operationId': payload.get('operationId'),
+        'configRevision': payload.get('configRevision'),
+        'origin': payload.get('origin') or {'sourceKey': payload.get('source'), 'path': payload.get('path')}})
+
+
+async def _execute_delete_video(payload: dict):
     source_name = payload.get("source")
     file_path = payload.get("path")
     if not isinstance(file_path, str) or not file_path:
         raise HTTPException(status_code=400)
     if source_name not in alist_instances:
-        raise HTTPException(status_code=404, detail=_action_response("delete", "failed", "源不存在", failed_reason="source_not_found", path=src_path))
+        raise HTTPException(status_code=404, detail=_action_response("delete", "failed", "源不存在", failed_reason="source_not_found", path=file_path))
     _raise_if_readonly_source(source_name, "delete", file_path)
     instance = alist_instances[source_name]
     conf = instance.get('conf', {})
-    token = instance['token']
+    driver = _source_driver(source_name)
+    token = str(instance.get('token') or '')
 
     pre_exists, pre_err = await _probe_media_exists(instance, file_path)
     if pre_err:
@@ -3275,11 +4617,20 @@ async def delete_video(payload: dict):
     # 带重试的删除（处理 SMB 共享锁 STATUS_SHARING_VIOLATION）
     max_retries = 3
     for attempt in range(max_retries):
-        success, msg = await AlistHelper.delete_file(instance['url'], token, file_path)
+        if driver == "webdav":
+            success, msg = await WebDavHelper.delete_file(
+                shared_http_client,
+                instance['url'],
+                str(conf.get('username') or ''),
+                str(conf.get('password') or ''),
+                file_path,
+            )
+        else:
+            success, msg = await AlistHelper.delete_file(instance['url'], token, file_path)
         if success:
             break
         # token 过期 → 刷新后重试
-        if 'token' in msg.lower():
+        if driver != "webdav" and 'token' in msg.lower():
             new_token, _ = await get_source_token(
                 shared_http_client, instance['url'].rstrip('/').replace('/dav', ''),
                 str(conf.get('username') or ''), str(conf.get('password') or ''), force_refresh=True)
@@ -3296,8 +4647,9 @@ async def delete_video(payload: dict):
 
     if success:
         verified, verify_msg, verify_state = await _verify_delete_committed(instance, file_path)
-        evicted = _evict_media_by_backend_path(instance['url'].rstrip('/').replace('/dav', ''), file_path)
+        evicted = 0
         if verified:
+            evicted = _evict_media_by_backend_path(instance['url'].rstrip('/').replace('/dav', ''), file_path)
             return _action_response(
                 "delete",
                 "confirmed",
@@ -3320,103 +4672,42 @@ async def delete_video(payload: dict):
 
 @app.post("/v1/move_video")
 async def move_video(payload: dict):
-    source_name, src_path, dst_dir = payload.get("source"), payload.get("src_path"), payload.get("dst_dir")
-    if not all([source_name, src_path, dst_dir]): raise HTTPException(status_code=400)
-    src_path = str(src_path)
-    dst_dir = str(dst_dir)
-    if source_name not in alist_instances:
-        raise HTTPException(status_code=404, detail=_action_response("delete", "failed", "源不存在", failed_reason="source_not_found", path=src_path))
-    _raise_if_readonly_source(source_name, "move", src_path)
-    instance = alist_instances[source_name]
-    conf = instance.get('conf', {})
-    base_url = instance['url'].rstrip('/').replace('/dav', '')
-    src_dir, file_name = os.path.split(src_path)
-    api_url = f"{base_url}/api/fs/move"
-    body = {"src_dir": src_dir or "/", "dst_dir": dst_dir, "names": [file_name]}
-
-    src_exists, src_err = await _probe_media_exists(instance, src_path)
-    if src_err:
-        raise HTTPException(status_code=502, detail=_action_response("delete", "failed", "源探测失败", failed_reason="probe_failed", path=src_path, detail=src_err))
-    if src_exists is False:
-        raise HTTPException(status_code=404, detail=_action_response("move", "failed", "源文件不存在", failed_reason="source_file_missing", src_path=src_path, dst_dir=dst_dir))
-
-    async def _do_move(token: str) -> dict:
-        client = shared_http_client or httpx.AsyncClient()
-        resp = await client.post(api_url, headers=AlistHelper.get_headers(token), json=body, timeout=15.0)
-        return resp.json()
-
-    # 带重试的移动（处理 token 过期和 SMB 共享锁）
-    max_retries = 3
-    last_msg = ''
-    token = instance['token']
-    for attempt in range(max_retries):
-        try:
-            data = await _do_move(token)
-        except Exception as e:
-            last_msg = str(e)
-            break
-        if data.get('code') == 200:
-            dst_path = _join_media_path(dst_dir, file_name)
-            verified, verify_msg, verify_state = await _verify_move_committed(instance, src_path, dst_path)
-            evicted_old = _evict_media_by_backend_path(base_url, src_path)
-            in_random_scope = _is_path_in_any_random_scope(dst_path)
-            evicted_dst = 0
-            if not in_random_scope:
-                evicted_dst = _evict_media_by_backend_path(base_url, dst_path)
-            if verified:
-                return _action_response(
-                    "move",
-                    "confirmed",
-                    "移动成功",
-                    src_path=src_path,
-                    dst_path=dst_path,
-                    in_random_scope=in_random_scope,
-                    evicted_old=evicted_old,
-                    evicted_dst=evicted_dst,
-                    verify_state=verify_state,
-                )
-            print(f"[move][pending] src={src_path} dst={dst_path} verify_state={verify_state}")
-            return _action_response(
-                "move",
-                "pending",
-                "已提交移动，稍后刷新确认",
-                src_path=src_path,
-                dst_path=dst_path,
-                in_random_scope=in_random_scope,
-                detail=verify_msg,
-                evicted_old=evicted_old,
-                evicted_dst=evicted_dst,
-                verify_state=verify_state,
-            )
-        last_msg = str(data.get('message', ''))
-        # token 过期 → 刷新后重试
-        if 'token' in last_msg.lower():
-            new_token, _ = await get_source_token(
-                shared_http_client, base_url,
-                str(conf.get('username') or ''), str(conf.get('password') or ''), force_refresh=True)
-            if new_token:
-                token = new_token
-                instance['token'] = token
-                continue
-        # SMB 共享锁 → 指数退避重试
-        if 'sharing' in last_msg.lower() or 'share access' in last_msg.lower() or 'incompatible' in last_msg.lower():
-            if attempt < max_retries - 1:
-                await asyncio.sleep(1 * (2 ** attempt))  # 指数退避: 1s, 2s, 4s
-                continue
-        break
-    raise HTTPException(status_code=500, detail=_action_response("move", "failed", "移动失败", failed_reason="upstream_move_failed", src_path=src_path, dst_dir=dst_dir, detail=last_msg))
+    # Compatibility route shares validation and idempotency with the new API.
+    # A legacy request has no destination source and cannot safely be inferred.
+    enriched = {**payload, 'kind': 'move'}
+    if not enriched.get('origin') and payload.get('source'):
+        enriched['origin'] = {'sourceKey': payload['source'], 'path': payload.get('src_path')}
+    request, sources, revision = _operation_request(enriched)
+    prepared = _prepare_operation(request, sources, revision)
+    if not prepared['allowed']:
+        _api_error(409, prepared['reasonCode'], prepared['message'])
+    return await submit_media_operation(enriched)
 
 @app.post("/v1/fs/rename")
 async def rename_file(payload: RenameModel):
+    try:
+        safe_path(payload.path)
+    except PolicyError as exc:
+        _api_error(400, exc.code, str(exc))
+    if not payload.new_name or payload.new_name in {'.', '..'} or any(char in payload.new_name for char in ('/', '\\', '\x00')):
+        _api_error(400, 'invalid_name', '新名称不能包含目录分隔符或父目录跳转')
     if payload.source not in alist_instances:
         raise HTTPException(status_code=404, detail=_action_response("rename", "failed", "源不存在", failed_reason="source_not_found", src_path=payload.path))
     _raise_if_readonly_source(payload.source, "rename", payload.path)
     instance = alist_instances[payload.source]
     base_url = instance['url'].rstrip('/').replace('/dav', '')
     url = f"{base_url}/api/fs/rename"
-    body = {"name": payload.new_name, "path": payload.path}
+    body = {"name": payload.new_name, "path": payload.path, "overwrite": False}
     try:
         client = shared_http_client or httpx.AsyncClient()
+        destination = _join_media_path(os.path.dirname(payload.path) or '/', payload.new_name)
+        if destination == _normalize_media_path(payload.path):
+            return _action_response('rename', 'confirmed', '名称未变化', src_path=payload.path, dst_path=destination)
+        existing, error = await AlistHelper.get_file_details_with_error(client, base_url, instance['token'], destination)
+        if existing is not None:
+            _api_error(409, 'target_exists', '同名目标已存在，禁止覆盖')
+        if error and not _is_object_not_found_error(error):
+            _api_error(502, 'target_unavailable', '无法确认目标不存在，未提交重命名')
         resp = await client.post(url, headers=AlistHelper.get_headers(instance['token']), json=body, timeout=15.0)
         data = resp.json()
         if data.get('code') != 200:
@@ -3456,18 +4747,89 @@ async def make_directory(payload: MkdirModel):
         raise HTTPException(status_code=404)
     _raise_if_readonly_source(payload.source, "mkdir", payload.path)
     instance = alist_instances[payload.source]
+    conf = instance.get('conf', {})
     base_url = instance['url'].rstrip('/').replace('/dav', '')
     url = f"{base_url}/api/fs/mkdir"
     body = {"path": payload.path}
     try:
         client = shared_http_client or httpx.AsyncClient()
-        resp = await client.post(url, headers=AlistHelper.get_headers(instance['token']), json=body, timeout=15.0)
-        data = resp.json()
+        token = instance['token']
+        data = {}
+        for attempt in range(2):
+            resp = await client.post(url, headers=AlistHelper.get_headers(token), json=body, timeout=15.0)
+            data = resp.json()
+            message = str(data.get('message') or '').lower()
+            token_invalid = resp.status_code in {401, 403} or any(
+                marker in message for marker in ('token', 'unauthorized', 'invalidated')
+            )
+            if data.get('code') == 200 or not token_invalid or attempt == 1:
+                break
+            refreshed, refresh_err = await get_source_token(
+                client,
+                base_url,
+                str(conf.get('username') or ''),
+                str(conf.get('password') or ''),
+                force_refresh=True,
+            )
+            if not refreshed:
+                raise HTTPException(status_code=502, detail=refresh_err or 'OpenList token refresh failed')
+            token = refreshed
+            instance['token'] = token
         if data.get('code') == 200:
             parent_path = os.path.dirname(_normalize_media_path(payload.path)) or "/"
             with suppress(Exception):
-                await AlistHelper.list_files_with_error(client, base_url, instance['token'], parent_path, refresh=True)
+                await AlistHelper.list_files_with_error(client, base_url, token, parent_path, refresh=True)
             return {"status": "success"}
+
+        # OpenList's fs/mkdir currently fails for WebDAV-backed mounts while
+        # the underlying WebDAV server supports MKCOL. Resolve the mount
+        # mapping from OpenList and retry against that backend directly.
+        if _source_driver(payload.source) == "openlist":
+            try:
+                storage_resp = await client.get(
+                    f"{base_url}/api/admin/storage/list",
+                    headers=AlistHelper.get_headers(token),
+                    timeout=15.0,
+                )
+                storage_data = storage_resp.json()
+                storages = ((storage_data.get("data") or {}).get("content") or [])
+                requested_path = _normalize_media_path(payload.path)
+                mount = next(
+                    (
+                        item for item in storages
+                        if isinstance(item, dict)
+                        and str(item.get("driver") or "").lower() == "webdav"
+                        and requested_path == str(item.get("mount_path") or "")
+                        or (
+                            isinstance(item, dict)
+                            and str(item.get("driver") or "").lower() == "webdav"
+                            and requested_path.startswith(str(item.get("mount_path") or "").rstrip("/") + "/")
+                        )
+                    ),
+                    None,
+                )
+                if mount:
+                    addition = json.loads(str(mount.get("addition") or "{}"))
+                    mount_path = _normalize_media_path(str(mount.get("mount_path") or "/"))
+                    suffix = requested_path[len(mount_path):].lstrip("/")
+                    root_folder = _normalize_media_path(str(addition.get("root_folder_path") or "/"))
+                    direct_path = _join_media_path(root_folder, suffix)
+                    direct_url = WebDavHelper.build_url(str(addition.get("address") or ""), direct_path)
+                    dav_resp, _ = await WebDavHelper.request(
+                        client,
+                        "MKCOL",
+                        direct_url,
+                        str(addition.get("username") or ""),
+                        str(addition.get("password") or ""),
+                        timeout=15.0,
+                    )
+                    if dav_resp.status_code in {200, 201, 204}:
+                        parent_path = os.path.dirname(requested_path) or "/"
+                        with suppress(Exception):
+                            await AlistHelper.list_files_with_error(client, base_url, token, parent_path, refresh=True)
+                        return {"status": "success", "backend": "webdav"}
+            except Exception as exc:
+                print(f"[mkdir] WebDAV fallback failed: {exc}")
         raise HTTPException(status_code=500, detail=data.get('message'))
     except HTTPException:
         raise

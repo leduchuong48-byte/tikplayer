@@ -32,8 +32,8 @@ class TokenRefreshPersistenceTests(unittest.IsolatedAsyncioTestCase):
         main._load_or_create_token_cipher()
 
         self.base_url = "https://alist.example.com"
-        self.username = "example-user"
-        self.password = "example-password"
+        self.username = "demo"
+        self.password = "your-password"
         self.cache_key = main._token_cache_key(self.base_url, self.username, self.password)
 
     def _restore_globals(self):

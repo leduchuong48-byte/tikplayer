@@ -1,36 +1,36 @@
 name: tikplayer
-
 services:
-  tikplayer:
-    build:
-      context: .
-    image: tikplayer:2.6
-    container_name: tikplayer
+  tikplayer-v3:
+    build: .
+    image: leduchuong/tikplayer:3.0
+    container_name: tikplayer-v3
     restart: unless-stopped
     ports:
-      - "8080:8000"
+      - "1015:8000"
     env_file:
-      - .env
-    devices:
-      - /dev/dri:/dev/dri
-    group_add:
-      - "44"
-      - "109"
+      - ./.env
     environment:
-      - LIBVA_DRIVER_NAME=iHD
-      - TRANSCODE_BACKENDS=qsv,vaapi,cpu
+      TIKPLAYER_BUILD_ID: "3.0-public"
+      LIBVA_DRIVER_NAME: iHD
+      TIKPLAYER_READ_ONLY: "0"
+      TIKPLAYER_CATALOG_READ_ENABLED: "0"
+      TIKPLAYER_REFRESH_INTERVAL_SECONDS: "300"
     volumes:
-      - ./image:/app/image
       - ./data:/app/data
-      - ./index.html:/app/index.html:ro
-      - ./offline.html:/app/offline.html:ro
-      - ./main.py:/app/main.py:ro
-      - ./sw.js:/app/sw.js:ro
-      - ./manifest.json:/app/manifest.json:ro
-      - ./static:/app/static:ro
+      - ./image:/app/image
     shm_size: "2gb"
     logging:
-      driver: "json-file"
+      driver: json-file
       options:
         max-size: "50m"
         max-file: "5"
+  # 可选：局域网 HTTPS 反向代理（需提前在 ./https 放置 server.crt 与 server.key）
+  # tikplayer-https:
+  #   image: nginx:stable-alpine
+  #   container_name: tikplayer-https
+  #   restart: unless-stopped
+  #   ports:
+  #     - "8443:443"
+  #   volumes:
+  #     - ./https/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+  #     - ./https:/etc/nginx/tls:ro

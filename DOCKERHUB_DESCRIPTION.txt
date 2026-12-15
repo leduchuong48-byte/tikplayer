@@ -1,1 +1,1 @@
-Phone-first self-hosted NAS media player for OpenList/AList and WebDAV sources.
+移动端优先的自托管个人媒资放映台 PWA，支持 OpenList/WebDAV、按需 HLS 硬件转码与防覆盖快速收纳。
